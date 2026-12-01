@@ -8,9 +8,9 @@ BigQuery to GCS.
   `src_{code}_vw`, built by `ViewManager.run()` in Phase Source VW) into
   `exp_src_long_tbl`, exports it as Avro shards, then merges the shards
   into one sorted Parquet file.
-- STG: materializes `stg_long_tbl` (built by `StagePipeline.build_long()`)
-  into `exp_stg_long_tbl`, exports that copy as Avro shards, then merges
-  them into one sorted Parquet file.
+- STG: clones `stg_long_tbl` (built by `StagePipeline.build_long()`,
+  checked by `CheckPipeline.run_stg()`) into `exp_stg_long_tbl`, exports
+  that copy as Avro shards, then merges them into one sorted Parquet file.
 - REF: exports a few small tables of `dataset_id` as single files
   (`cfg_stage_tbl.csv`, `dim_ref_scope_country_tbl.csv`,
   `dim_ref_scope_region_tbl.parquet` by default).
@@ -53,10 +53,14 @@ SRC workflow — `run_src()`
                             "Parquet step" below).
 
 STG workflow — `run_stg()`
-  1. `build_stg_table()`    CREATE OR REPLACE TABLE exp_stg_long_tbl AS
-                            SELECT * FROM stg_long_tbl (no ORDER BY): a
-                            frozen copy, so a rebuild of stg_long_tbl
-                            during the export can't break the shards.
+  0. Warns (never blocks) if CheckPipeline's `chk_stg_long_tbl` is missing
+     or older than stg_long_tbl, i.e. this version wasn't checked against
+     the previous export (Phase Check Changes).
+  1. `build_stg_table()`    CREATE OR REPLACE TABLE exp_stg_long_tbl
+                            CLONE stg_long_tbl: a frozen copy (no query
+                            cost), so a rebuild of stg_long_tbl during the
+                            export can't break the shards. It is also the
+                            baseline the next check compares against.
   2. `export_stg_to_gcs()`  exp_stg_long_tbl -> sharded Avro (Avro, not
                             Parquet, because the table has a JSON column
                             that BigQuery's Parquet export can't handle).
@@ -257,6 +261,7 @@ class ExportPipeline:
         src_table_name: str = "exp_src_long_tbl",
         stg_table_name: str = "stg_long_tbl",
         stg_export_name: str = "exp_stg_long_tbl",
+        stg_check_table_name: Optional[str] = "chk_stg_long_tbl",
         ref_exports: Optional[Dict[str, str]] = None,
         src_export_compression: Optional[str] = "SNAPPY",
         stg_export_compression: Optional[str] = "SNAPPY",
@@ -283,6 +288,9 @@ class ExportPipeline:
         stg_table_name: the table build_stg_table() copies.
         stg_export_name: the STG copy table build_stg_table() writes;
             also the name of its Avro folder and Parquet file.
+        stg_check_table_name: CheckPipeline's diff table; run_stg() warns
+            if it is missing or older than stg_table_name. None = no
+            warning.
         ref_exports: {table name in dataset_id: "CSV" | "PARQUET"} for
             run_ref(); defaults to DEFAULT_REF_EXPORTS.
         src_export_compression / stg_export_compression: Avro compression
@@ -308,6 +316,7 @@ class ExportPipeline:
         self.src_table_name = src_table_name
         self.stg_table_name = stg_table_name
         self.stg_export_name = stg_export_name
+        self.stg_check_table_name = stg_check_table_name
         self.ref_exports = dict(ref_exports or DEFAULT_REF_EXPORTS)
         for table, fmt in self.ref_exports.items():
             if fmt.upper() not in _REF_FORMATS:
@@ -989,13 +998,36 @@ class ExportPipeline:
         StagePipeline.build_long()) and the log table exists."""
         self._check_base_tables({"Stage long table": self._stg_table_fqn})
 
+    def _warn_if_unchecked(self) -> None:
+        """Prints a warning (never blocks) when CheckPipeline's diff table
+        is missing or older than stg_long_tbl: this version of the table
+        hasn't been compared with the previous export."""
+        if not self.stg_check_table_name:
+            return
+        check_fqn = self._table_fqn(self.stg_check_table_name)
+        try:
+            check = self.bq_client.get_table(check_fqn)
+        except NotFound:
+            reason = f"`{self.stg_check_table_name}` doesn't exist"
+        else:
+            stg = self.bq_client.get_table(self._stg_table_fqn)
+            if check.modified >= stg.modified:
+                print(f"Check OK: `{self.stg_check_table_name}` ({check.modified:%Y-%m-%d %H:%M} UTC) is newer "
+                      f"than `{self.stg_table_name}` ({stg.modified:%Y-%m-%d %H:%M} UTC).")
+                return
+            reason = (f"`{self.stg_check_table_name}` ({check.modified:%Y-%m-%d %H:%M} UTC) is older than "
+                      f"`{self.stg_table_name}` ({stg.modified:%Y-%m-%d %H:%M} UTC)")
+        bar = "!" * 70
+        print(f"\n{bar}\nWARNING: {reason}: this stg_long_tbl was not checked against the previous "
+              f"export (Phase Check Changes). Exporting anyway.\n{bar}")
+
     def build_stg_table(self, confirm_apply: bool = False) -> Dict[str, Any]:
-        """CREATE OR REPLACE TABLE exp_stg_long_tbl AS SELECT * FROM
-        stg_long_tbl — no ORDER BY, no CLUSTER BY / PARTITION BY. The
-        export and the Parquet step then read this frozen copy, so a
-        rebuild of stg_long_tbl meanwhile doesn't invalidate the shards."""
-        sql = (f"CREATE OR REPLACE TABLE `{self._stg_export_table_fqn}`\nAS\n"
-               f"SELECT * FROM `{self._stg_table_fqn}`")
+        """CREATE OR REPLACE TABLE exp_stg_long_tbl CLONE stg_long_tbl — a
+        frozen copy with no query cost. The export and the Parquet step
+        then read it, so a rebuild of stg_long_tbl meanwhile doesn't
+        invalidate the shards; it is also CheckPipeline's baseline."""
+        sql = (f"CREATE OR REPLACE TABLE `{self._stg_export_table_fqn}`\n"
+               f"CLONE `{self._stg_table_fqn}`")
         if not confirm_apply:
             print(f"[DRY RUN] build_stg_table(): would (re)build `{self.stg_export_name}` "
                   f"from `{self.stg_table_name}`. Set confirm_apply=True to execute.")
@@ -1020,8 +1052,10 @@ class ExportPipeline:
 
     def run_stg(self, confirm_apply: bool = False) -> pd.DataFrame:
         """build_stg_table -> export_stg_to_gcs -> parquet_stg, stopping at
-        the first failure. Calls validate_stg() first."""
+        the first failure. Calls validate_stg() first, then warns if the
+        STG check is missing or out of date."""
         self.validate_stg()
+        self._warn_if_unchecked()
         if not confirm_apply:
             print(f"[DRY RUN] run_stg(): would run build_stg_table (`{self.stg_table_name}` -> "
                   f"`{self.stg_export_name}`) -> export_stg_to_gcs ('{self._stg_export_uri}') -> "

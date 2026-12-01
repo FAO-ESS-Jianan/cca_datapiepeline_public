@@ -4,7 +4,7 @@ Class definitions and reusable code for the CCA data pipeline, designed to run i
 
 ## Pipeline stages
 
-Data moves through the pipeline in three stages, each with its own BigQuery config table and log table:
+Data moves through the pipeline in the stages below, each with its own BigQuery log table (the first three also with a config table):
 
 ```
 Source config (Sheet)          Indicator config (Sheet)
@@ -19,6 +19,8 @@ src_*_exttbl (BQ, per source)  stg_* tables (BQ)
 1. **Config sync** ([py/config_sheet_syncer.py](py/config_sheet_syncer.py)) — keeps a human-edited Google Sheet and its BigQuery config table in sync in both directions, with validation and a sync log.
 2. **Source ingestion** ([py/source_pipeline.py](py/source_pipeline.py), [py/source_processors.py](py/source_processors.py)) — downloads a raw source file, converts it to Parquet, uploads it to GCS, and exposes it as a BigQuery external table.
 3. **Staging** ([py/stage_pipeline.py](py/stage_pipeline.py)) — builds/refreshes `stg_*` tables from the indicator config, tracking each indicator's status through a review lifecycle, and combines them into the gap-filled `stg_long_tbl`.
+4. **Change check** ([py/check_pipeline.py](py/check_pipeline.py)) — compares the new `stg_long_tbl` with the last exported copy (`exp_stg_long_tbl`) before it is exported again: schema, keys with data vs the scope grid, and value changes, into `chk_*` tables.
+5. **Export** ([py/export_pipeline.py](py/export_pipeline.py)) — exports the long tables and reference tables to GCS as Avro shards and sorted Parquet files.
 
 ## Modules
 
@@ -73,9 +75,19 @@ Status lifecycle: `DRAFT → REVIEW` (via `update()`, the only status change thi
 
 All three default to a dry-run preview and only execute once `confirm_apply=True` is passed. Groups write to different `stg_tbl`, so their BigQuery jobs run in parallel — up to `max_concurrency` at a time (default 10; `max_concurrency=1` runs them one after another). Each job is labelled `afs_pipeline=stage`, `afs_run_type`, `afs_run_id`, so a run can be found in `INFORMATION_SCHEMA.JOBS`. Every `(stg_view, stg_tbl)` group and every `build_long()` step is logged (`step` column: `BUILD_STG_TBL` for groups, the step name otherwise), so one failing group doesn't block or roll back the others.
 
+### `py/check_pipeline.py` — `CheckPipeline`
+
+Phase Check Changes, between Stage and Export, report only (never blocks, never writes to a `stg_*` / `exp_*` object). `run_stg(confirm_apply=False)` compares the new `stg_long_tbl` (NEW) with `exp_stg_long_tbl`, the clone made by the last STG export (OLD), using the current grid `stg_ref_m49_uid_year_vw` (REF). A row has data when `afs_value` and `value` are not both `NULL`; rows without data are ignored. Three steps, logged to its own log table with `job_status` `SUCCESS` / `WARNING` / `FAILED` (a `WARNING` doesn't stop the run):
+
+- `check_stg_schema()` — column names / types of OLD vs NEW; any difference is a `WARNING` and only the common columns are compared.
+- `check_stg_dim()` — every `(afs_m49_code, afs_year, afs_uid)` of REF and of the OLD / NEW rows with data, flagged `chk_in_ref` / `chk_in_old` / `chk_in_new` → `chk_stg_long_dim_tbl` (keys ADDED / REMOVED between OLD and NEW, and keys with data outside REF). Any row is a `WARNING`. REF keys with no data on either side aren't stored; the coverage report gives the share of the grid with data per `afs_uid`, OLD vs NEW.
+- `check_stg_diff()` — OLD vs NEW restricted to REF keys and rows with data, joined on the key and compared column by column → `chk_stg_long_tbl` (`ADDED` / `REMOVED` / `CHANGED`, `chk_changed_columns`, old values in `chk_old`). Compared: the `afs_` columns except the key, `afs_area_name`, `afs_iso3c` and time columns (TIMESTAMP / DATE types or a name ending in `_at`), which are kept for context only; FLOAT columns are compared after `ROUND(x, 4)`.
+
+Both `chk_*` tables are replaced on every run. Summaries of the last run are in `reports` (DataFrames: `schema`, `dim_summary`, `coverage`, `diff_by_type`, `diff_by_column`, `diff_by_uid`).
+
 ### `py/export_pipeline.py` — `ExportPipeline`
 
-Exports two long tables and a few reference tables to GCS: `run_src()` materializes `src_long_vw` (built by `ViewManager.run()`: UNION ALL of the `src_{code}_vw` of every non-null `afs_source_code` in `cfg_source_tbl`, missing views skipped with a warning) into `exp_src_long_tbl` (no `ORDER BY`: BigQuery doesn't use row order) and exports it as Avro shards, then merges them with DuckDB into one Parquet file sorted by `afs_m49_code, afs_source_code, afs_year` (`exp_src_long_tbl_merged.parquet` + a `_merged_YYYYMMDD.parquet` copy); `run_stg()` does the same for `stg_long_tbl` (built by `StagePipeline.build_long()`): it copies it into `exp_stg_long_tbl`, then exports that copy (Avro folder and Parquet file also named `exp_stg_long_tbl`), sorted by `afs_m49_code, afs_uid, afs_year`; `run_ref()` exports `cfg_stage_tbl.csv`, `dim_ref_scope_country_tbl.csv` and `dim_ref_scope_region_tbl.parquet` (each + a `_YYYYMMDD` copy). The Parquet step runs on the calling machine with DuckDB (imported only there): resumable parallel download, sorted conversion that spills to disk, row counts checked against BigQuery, parallel upload, then a server-side copy to the dated name.
+Exports two long tables and a few reference tables to GCS: `run_src()` materializes `src_long_vw` (built by `ViewManager.run()`: UNION ALL of the `src_{code}_vw` of every non-null `afs_source_code` in `cfg_source_tbl`, missing views skipped with a warning) into `exp_src_long_tbl` (no `ORDER BY`: BigQuery doesn't use row order) and exports it as Avro shards, then merges them with DuckDB into one Parquet file sorted by `afs_m49_code, afs_source_code, afs_year` (`exp_src_long_tbl_merged.parquet` + a `_merged_YYYYMMDD.parquet` copy); `run_stg()` does the same for `stg_long_tbl` (built by `StagePipeline.build_long()`): it clones it into `exp_stg_long_tbl` (`CREATE OR REPLACE TABLE … CLONE`, no query cost; also the baseline of the next `CheckPipeline` run, and `run_stg()` warns, without blocking, when `chk_stg_long_tbl` is missing or older than `stg_long_tbl`), then exports that copy (Avro folder and Parquet file also named `exp_stg_long_tbl`), sorted by `afs_m49_code, afs_uid, afs_year`; `run_ref()` exports `cfg_stage_tbl.csv`, `dim_ref_scope_country_tbl.csv` and `dim_ref_scope_region_tbl.parquet` (each + a `_YYYYMMDD` copy). The Parquet step runs on the calling machine with DuckDB (imported only there): resumable parallel download, sorted conversion that spills to disk, row counts checked against BigQuery, parallel upload, then a server-side copy to the dated name.
 
 ## Design notes
 
