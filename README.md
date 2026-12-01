@@ -75,7 +75,7 @@ All three default to a dry-run preview and only execute once `confirm_apply=True
 
 ### `py/export_pipeline.py` — `ExportPipeline`
 
-Exports two long tables to GCS as sharded Avro: `run_src()` materializes `src_long_vw` (built by `ViewManager.run()`: UNION ALL of the `src_{code}_vw` of every non-null `afs_source_code` in `cfg_source_tbl`, missing views skipped with a warning) into `exp_src_long_tbl` and exports it; `run_stg()` exports `stg_long_tbl` (built by `StagePipeline.build_long()`) to the unchanged `exp_stg_long_tbl/` GCS folder.
+Exports two long tables and a few reference tables to GCS: `run_src()` materializes `src_long_vw` (built by `ViewManager.run()`: UNION ALL of the `src_{code}_vw` of every non-null `afs_source_code` in `cfg_source_tbl`, missing views skipped with a warning) into `exp_src_long_tbl` (no `ORDER BY`: BigQuery doesn't use row order) and exports it as Avro shards, then merges them with DuckDB into one Parquet file sorted by `afs_m49_code, afs_source_code, afs_year` (`exp_src_long_tbl_merged.parquet` + a `_merged_YYYYMMDD.parquet` copy); `run_stg()` does the same for `stg_long_tbl` (built by `StagePipeline.build_long()`): it copies it into `exp_stg_long_tbl`, then exports that copy (Avro folder and Parquet file also named `exp_stg_long_tbl`), sorted by `afs_m49_code, afs_uid, afs_year`; `run_ref()` exports `cfg_stage_tbl.csv`, `dim_ref_scope_country_tbl.csv` and `dim_ref_scope_region_tbl.parquet` (each + a `_YYYYMMDD` copy). The Parquet step runs on the calling machine with DuckDB (imported only there): resumable parallel download, sorted conversion that spills to disk, row counts checked against BigQuery, parallel upload, then a server-side copy to the dated name.
 
 ## Design notes
 

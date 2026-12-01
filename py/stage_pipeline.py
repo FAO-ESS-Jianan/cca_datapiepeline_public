@@ -1268,9 +1268,11 @@ LEFT JOIN indicators
              "dry_run_sql": long_select_standalone, "count_rows": False},
             {"step": STEP_MATERIALIZE_LONG, "stg_view": LONG_VIEW_NAME, "stg_tbl": LONG_TABLE_NAME,
              "afs_uid_list": [],
+             # No ORDER BY: BigQuery doesn't keep or use a table's row
+             # order (only partitioning / clustering prune data), so sorting
+             # here would only cost time. The Parquet export sorts instead.
              "sql": (f"CREATE OR REPLACE TABLE `{self._table_fqn(LONG_TABLE_NAME)}` AS\n"
-                     f"SELECT * FROM `{self._table_fqn(LONG_VIEW_NAME)}`\n"
-                     f"ORDER BY afs_m49_code, afs_id, afs_year"),
+                     f"SELECT * FROM `{self._table_fqn(LONG_VIEW_NAME)}`"),
              "dry_run_sql": None, "count_rows": True},
         ]
 
