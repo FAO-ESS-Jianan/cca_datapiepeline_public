@@ -75,7 +75,7 @@ All three default to a dry-run preview and only execute once `confirm_apply=True
 
 ### `py/export_pipeline.py` — `ExportPipeline`
 
-Exports two long tables to GCS as sharded Avro: `run_src()` builds `exp_src_long_tbl` from the `src_*_vw` views and exports it; `run_stg()` exports `stg_long_tbl` (built by `StagePipeline.build_long()`) to the unchanged `exp_stg_long_tbl/` GCS folder.
+Exports two long tables to GCS as sharded Avro: `run_src()` materializes `src_long_vw` (built by `ViewManager.run()`: UNION ALL of the `src_{code}_vw` of every non-null `afs_source_code` in `cfg_source_tbl`, missing views skipped with a warning) into `exp_src_long_tbl` and exports it; `run_stg()` exports `stg_long_tbl` (built by `StagePipeline.build_long()`) to the unchanged `exp_stg_long_tbl/` GCS folder.
 
 ## Design notes
 

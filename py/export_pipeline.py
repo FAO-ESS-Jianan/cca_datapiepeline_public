@@ -4,18 +4,15 @@
 ExportPipeline — the BigQuery-only workflow that exports two long tables
 to GCS:
 
-- SRC: builds `exp_src_long_tbl` from the per-source `src_*_vw` views
-  (raw, "unprocessed") and exports it.
+- SRC: materializes the view `src_long_vw` (UNION ALL of every
+  `src_{code}_vw`, built by `ViewManager.run()` in Phase
+  Source VW) into `exp_src_long_tbl` and exports it.
 - STG: exports `stg_long_tbl` (indicator-filtered, "processed",
-  gap-filled), which `StagePipeline.build_long()` builds. This class
-  doesn't build it.
+  gap-filled), which `StagePipeline.build_long()` builds.
 
-This runs strictly *after* `StagePipeline` has already built/refreshed
-the `stg_*_tbl` tables and `stg_long_tbl` (and after the `src_*_vw` views
-that feed them already exist) — this class never writes to a `stg_*`
-object or a `src_*` view, it only reads from them. It reads
-`cfg_stage_tbl` (SRC only, to find the source codes) but does not touch
-its `status` column and does not create or alter it.
+Neither union is defined here: this class only materializes / exports.
+It never writes to a `stg_*` object or a `src_*` view, it only reads from
+them.
 
 The pipeline is split into two independent workflows, each with its own
 `validate_*()` and `run_*()` entry point and its own step methods. Always
@@ -23,20 +20,15 @@ a full rebuild (no incremental mode); each `run_*()` runs its steps in
 order and stops at the first failure.
 
 SRC workflow — `run_src()`
-  1. `build_src_view()`       CREATE OR REPLACE VIEW `exp_src_long_vw`: UNION
-                              ALL of every `src_{code}_vw` (the raw view
-                              `stg_{code}_tbl` reads from, before any
-                              indicator-level `filter_string`) whose
-                              `afs_source_code` appears (non-null, any
-                              status) in `cfg_stage_tbl`, filtered to
-                              `afs_year >= start_year`.
-  2. `build_src_table()`      CREATE OR REPLACE TABLE `exp_src_long_tbl` as a
-                              straight `SELECT *` of the view — no
+  1. `build_src_table()`      CREATE OR REPLACE TABLE `exp_src_long_tbl` as a
+                              straight `SELECT *` of `src_long_vw` — no
                               ref table, no gap-filling, ordered by
                               afs_m49_code, afs_source_code, afs_year; no
                               CLUSTER BY / PARTITION BY (performance
-                              tuning comes later).
-  3. `export_src_to_gcs()`    Extract job: `exp_src_long_tbl` -> Avro
+                              tuning comes later). This is where an error
+                              inside one of the src_*_vw first shows up,
+                              since a view is only evaluated when read.
+  2. `export_src_to_gcs()`    Extract job: `exp_src_long_tbl` -> Avro
                               file(s) under
                               `{gcs_base_uri}/exp_src_long_tbl/exp_src_long_tbl_*.avro`.
                               Compressed by default
@@ -69,17 +61,14 @@ mixed into anything that reads the folder later. So by default
 subfolder (`{gcs_base_uri}/{export_name}/`) is deleted right before the
 extract job runs. Nothing outside that subfolder is touched.
 
-Environment-free: the dataset, the config / log table ids and the GCS
-export location are passed in by the caller. Table ids are always full
-ids (`project.dataset.table`), dataset ids are `project.dataset`. The
-`src_*_vw` / `stg_long_tbl` inputs are read from, and the SRC union view
-and output table are written to, `dataset_id`.
+Environment-free: the dataset, the log table id and the GCS export
+location are passed in by the caller. Table ids are always full ids
+(`project.dataset.table`), dataset ids are `project.dataset`.
+`src_long_vw` / `stg_long_tbl` are read from, and `exp_src_long_tbl` is
+written to, `dataset_id`.
 
-Validation only checks table names: SRC needs `cfg_stage_tbl` and looks
-up the expected `src_*_vw` (missing ones are skipped with a warning, none
-found raises); STG needs `stg_long_tbl`. The log table is created if it
-doesn't exist. There is no schema check: UNION ALL is positional, so
-every unioned `src_*_vw` must have identical columns in identical order.
+Validation only checks table names: SRC needs `src_long_vw`, STG needs
+`stg_long_tbl`. The log table is created if it doesn't exist.
 
 Nothing is executed until `confirm_apply=True` is passed explicitly, on
 the step methods or `run_src()` / `run_stg()`; without it they return a
@@ -100,7 +89,6 @@ from google.api_core.exceptions import GoogleAPIError, NotFound
 # blowing up a log table row.
 MAX_ERROR_MESSAGE_LEN = 2000
 
-STEP_BUILD_SRC_VIEW = "BUILD_SRC_VIEW"
 STEP_BUILD_SRC_TABLE = "BUILD_SRC_TABLE"
 STEP_EXPORT_SRC_GCS = "EXPORT_SRC_GCS"
 STEP_EXPORT_STG_GCS = "EXPORT_STG_GCS"
@@ -130,20 +118,20 @@ def _split_gcs_uri(uri: str) -> Tuple[str, str]:
 
 class ExportPipeline:
     """The BigQuery-only pipeline that exports two long tables to GCS:
-    src (union of src_*_vw, built here) and stg (`stg_long_tbl`, built by
-    StagePipeline.build_long()). Each has its own validate_*() / run_*()
-    entry point (see the module docstring).
+    src (`src_long_vw`, built by ViewManager.run(),
+    materialized here into `exp_src_long_tbl`) and stg (`stg_long_tbl`,
+    built by StagePipeline.build_long()). Each has its own validate_*() /
+    run_*() entry point (see the module docstring).
 
-    This class only reads `cfg_stage_tbl`, the `src_*_vw` views and
-    `stg_long_tbl` — it never creates or alters any of them; it owns only
-    the SRC union view and output table, and its own log table.
+    This class only reads `src_long_vw` and `stg_long_tbl` — it never
+    creates or alters them; it owns only `exp_src_long_tbl` and its own
+    log table.
 
     Usage:
         pipeline = ExportPipeline(
             bq_client=bq_client,
             gcs_client=gcs_client,
             dataset_id="my-project.my_dataset",
-            cfg_table_id="my-project.my_dataset.cfg_stage_tbl",
             log_table_id="my-project.my_dataset.log_export_tbl",
             gcs_base_uri="gs://my-bucket/exports",
         )
@@ -156,27 +144,27 @@ class ExportPipeline:
         bq_client: bigquery.Client,
         gcs_client: storage.Client,
         dataset_id: str,
-        cfg_table_id: str,
         log_table_id: str,
         gcs_base_uri: str,
-        src_view_name: str = "exp_src_long_vw",
+        src_view_name: str = "src_long_vw",
         src_table_name: str = "exp_src_long_tbl",
         stg_table_name: str = "stg_long_tbl",
         stg_export_name: str = "exp_stg_long_tbl",
-        start_year: int = 2010,
         src_export_compression: Optional[str] = "SNAPPY",
         stg_export_compression: Optional[str] = "SNAPPY",
         clear_export_folder: bool = True,
     ):
         """
-        dataset_id: full dataset id (`project.dataset`) the src_*_vw /
-            stg_long_tbl inputs are read from and the SRC exp_* objects
-            (named by src_view_name / src_table_name) are written to.
-        cfg_table_id: full table id of the stage config table (read only).
+        dataset_id: full dataset id (`project.dataset`) src_long_vw /
+            stg_long_tbl are read from and exp_src_long_tbl is written to.
         log_table_id: full table id of this pipeline's log table (created
             if it doesn't exist).
         gcs_base_uri: `gs://bucket[/prefix]` directory the exports go
             under — no wildcard, no filename.
+        src_view_name: the view build_src_table() materializes (built by
+            ViewManager.run()).
+        src_table_name: the SRC output table; also the GCS subfolder and
+            file prefix of the SRC export.
         stg_table_name: the table run_stg() exports (built by
             StagePipeline.build_long()).
         stg_export_name: GCS subfolder and file prefix of the STG export.
@@ -184,7 +172,6 @@ class ExportPipeline:
         self.bq_client = bq_client
         self.gcs_client = gcs_client
         self.dataset_id = _full_id(dataset_id, 2, "dataset_id")
-        self.cfg_table_id = _full_id(cfg_table_id, 3, "cfg_table_id")
         self.log_table_id = _full_id(log_table_id, 3, "log_table_id")
         _split_gcs_uri(gcs_base_uri)  # validate early
         self.gcs_base_uri = gcs_base_uri.rstrip("/")
@@ -192,8 +179,6 @@ class ExportPipeline:
         self.src_table_name = src_table_name
         self.stg_table_name = stg_table_name
         self.stg_export_name = stg_export_name
-        # Lower bound applied inside the SRC union view (afs_year >= start_year).
-        self.start_year = start_year
         # Avro compression for both exports. Defaults to "SNAPPY" so
         # exports are compressed unless the caller opts out; the other
         # supported value is "DEFLATE" (smaller but slower), and None
@@ -251,13 +236,6 @@ class ExportPipeline:
         return self._export_uri(self.stg_export_name, "avro")
 
     @staticmethod
-    def _src_view_name(afs_source_code: str) -> str:
-        """Same naming rule as StagePipeline's per-source raw view —
-        the view that stg_{code}_tbl itself reads from, before any
-        indicator-level filter_string is applied."""
-        return f"src_{afs_source_code}_vw"
-
-    @staticmethod
     def _new_run_id() -> str:
         return datetime.now().strftime("%Y%m%d-%H%M%S")
 
@@ -272,23 +250,6 @@ class ExportPipeline:
             msg = msg[:MAX_ERROR_MESSAGE_LEN] + " …[truncated]"
         return msg
 
-    def _existing_tables(self) -> set:
-        """Short names of every table / view in dataset_id."""
-        return {t.table_id for t in self.bq_client.list_tables(self.dataset_id)}
-
-    def _distinct_source_codes(self) -> List[str]:
-        """Every non-null afs_source_code in cfg_stage_tbl — status is
-        deliberately ignored: a src_vw can hold real data even for an
-        indicator that isn't live right now, and the SRC union view is
-        meant to reflect everything physically present."""
-        sql = f"""
-        SELECT DISTINCT afs_source_code
-        FROM `{self.cfg_table_id}`
-        WHERE afs_source_code IS NOT NULL
-        """
-        df = self.bq_client.query(sql).to_dataframe()
-        return sorted(df["afs_source_code"].dropna().unique().tolist())
-
     # ------------------------------------------------------------------
     # Log table
     # ------------------------------------------------------------------
@@ -297,18 +258,18 @@ class ExportPipeline:
     def _log_table_schema() -> List[bigquery.SchemaField]:
         return [
             bigquery.SchemaField("run_id", "STRING"),
-            # BUILD_SRC_VIEW / BUILD_SRC_TABLE / EXPORT_SRC_GCS / EXPORT_STG_GCS
-            # (older rows may also hold BUILD_REF_TABLE / BUILD_STG_VIEW /
-            # BUILD_STG_TABLE, from before those steps moved to StagePipeline)
+            # BUILD_SRC_TABLE / EXPORT_SRC_GCS / EXPORT_STG_GCS (older rows
+            # may also hold BUILD_SRC_VIEW, BUILD_REF_TABLE, BUILD_STG_VIEW,
+            # BUILD_STG_TABLE, from before those steps moved to ViewManager /
+            # StagePipeline)
             bigquery.SchemaField("step", "STRING"),
-            bigquery.SchemaField("object_name", "STRING"),    # view name / table name / gcs uri
+            bigquery.SchemaField("object_name", "STRING"),    # table name / gcs uri
             bigquery.SchemaField("job_status", "STRING"),     # SUCCESS / FAILED
             bigquery.SchemaField("error_message", "STRING"),
             bigquery.SchemaField("bq_job_id", "STRING"),
             bigquery.SchemaField("rows_affected", "INTEGER"),
-            # Names of the source objects unioned by the step (src_*_vw for
-            # BUILD_SRC_VIEW). Column name kept as-is so existing log tables
-            # stay compatible.
+            # Only filled by the old BUILD_SRC_VIEW / BUILD_STG_VIEW steps;
+            # kept so existing log tables stay compatible.
             bigquery.SchemaField("source_stg_tbls", "STRING", mode="REPEATED"),
             bigquery.SchemaField("created_at", "TIMESTAMP"),
         ]
@@ -319,13 +280,13 @@ class ExportPipeline:
         print(f"Created log table `{self.log_table_id}`.")
 
     # ------------------------------------------------------------------
-    # Validation helpers (table names only) + discovery
+    # Validation helper (table names only)
     # ------------------------------------------------------------------
 
     def _check_base_tables(self, required: Dict[str, str]) -> None:
-        """Table-name checks only: every table in `required` (label ->
-        full id) must exist — this class never creates them. The log
-        table is created if it doesn't exist."""
+        """Table-name checks only: every table / view in `required`
+        (label -> full id) must exist — this class never creates them.
+        The log table is created if it doesn't exist."""
         for label, table_id in required.items():
             if not self._table_exists(table_id):
                 raise RuntimeError(f"{label} '{table_id}' not found. ExportPipeline does not create it.")
@@ -337,21 +298,6 @@ class ExportPipeline:
         else:
             print(f"Log table '{self.log_table_id}' found.")
 
-    def _discover_src_views(self) -> List[str]:
-        """Existing src_{code}_vw views (raw, before any indicator-level
-        filter_string is applied), for every non-null, distinct
-        afs_source_code in cfg_stage_tbl. A source configured but not yet
-        built is skipped with a warning rather than failing the whole
-        run."""
-        expected = {self._src_view_name(code) for code in self._distinct_source_codes()}
-        existing = self._existing_tables()
-
-        found = sorted(expected & existing)
-        missing = sorted(expected - existing)
-        if missing:
-            print(f"WARNING: {len(missing)} expected src_vw not found and will be skipped: {missing}")
-        return found
-
     # ------------------------------------------------------------------
     # Shared job runner
     # ------------------------------------------------------------------
@@ -360,8 +306,8 @@ class ExportPipeline:
         """Runs one BQ job. Never raises — failures are captured and
         returned so the caller (_run_sequence) can decide whether to stop.
         If count_table is given and the job succeeds, rows_affected is
-        filled in from that table's current num_rows (see callers for
-        why — DDL/EXPORT statements don't populate num_dml_affected_rows).
+        filled in from that table's current num_rows (CREATE TABLE AS
+        SELECT is DDL, so num_dml_affected_rows isn't populated).
         """
         result: Dict[str, Any] = {
             "job_status": "FAILED",
@@ -513,9 +459,7 @@ class ExportPipeline:
 
     def _write_log(self, run_id: str, results: List[Dict[str, Any]]) -> None:
         """One log row per step, success or failure — a full execution
-        history, not just an error log. Granularity is per-step here
-        (not per-source-group like StagePipeline's log) since these
-        steps are sequential, not independent units of work."""
+        history, not just an error log."""
         if not results:
             return
 
@@ -540,59 +484,14 @@ class ExportPipeline:
             print(f"WARNING: failed to write {len(errors)} row(s) to {self.log_table_id}: {errors}")
 
     # ==================================================================
-    # SRC WORKFLOW — exp_src_long_vw -> exp_src_long_tbl -> Avro on GCS
+    # SRC WORKFLOW — src_long_vw -> exp_src_long_tbl -> Avro on GCS
     # ==================================================================
 
     def validate_src(self) -> None:
-        """Table-name checks only: cfg_stage_tbl exists, the log table
-        exists (created if not), and at least one expected src_*_vw
-        exists (missing ones are warned about and skipped)."""
-        self._check_base_tables({"Config table": self.cfg_table_id})
-        views = self._discover_src_views()
-        if not views:
-            raise RuntimeError("No src_*_vw found for the source codes in cfg_stage_tbl.")
-        print(f"{len(views)} src_vw found.")
-
-    # ------------------------------------------------------------------
-    # SRC step 1 — src view (union of src_*_vw, unprocessed)
-    # ------------------------------------------------------------------
-
-    def _build_src_view_query(self, src_views: List[str]) -> str:
-        if not src_views:
-            raise ValueError("No src_vw available to union into the src view.")
-        selects = [f"SELECT * FROM `{self._table_fqn(v)}` WHERE afs_year >= {self.start_year}" for v in src_views]
-        return "\nUNION ALL\n".join(selects)
-
-    def build_src_view(self, confirm_apply: bool = False) -> Dict[str, Any]:
-        """CREATE OR REPLACE VIEW exp_src_long_vw as the UNION ALL of
-        every src_vw found by _discover_src_views() — the raw,
-        per-source views (i.e. "unprocessed": before any indicator-level
-        filter_string is applied), as opposed to StagePipeline's
-        indicator-filtered stg_long_tbl. Always a full replace, no
-        rows_affected (a view holds no data of its own). No schema
-        check: UNION ALL is positional, so every src_vw must have
-        identical columns in identical order.
-        """
-        src_views = self._discover_src_views()
-        union_query = self._build_src_view_query(src_views)
-
-        if not confirm_apply:
-            print(
-                f"[DRY RUN] build_src_view(): would union {len(src_views)} src_vw "
-                f"into `{self.src_view_name}`: {src_views}. Set confirm_apply=True to execute."
-            )
-            return {"src_views": src_views, "sql": union_query}
-
-        sql = f"CREATE OR REPLACE VIEW `{self._src_view_fqn}` AS\n{union_query}"
-        result = self._run_job(sql)
-        result["step"] = STEP_BUILD_SRC_VIEW
-        result["object_name"] = self.src_view_name
-        result["source_stg_tbls"] = src_views
-        return result
-
-    # ------------------------------------------------------------------
-    # SRC step 2 — src table (straight materialization, no ref table)
-    # ------------------------------------------------------------------
+        """Table-name checks only: src_long_vw exists (built by
+        ViewManager.run()) and the log table exists (created
+        if not)."""
+        self._check_base_tables({"Source long view": self._src_view_fqn})
 
     def _build_src_table_query(self) -> str:
         return (
@@ -602,19 +501,19 @@ class ExportPipeline:
 
     def build_src_table(self, confirm_apply: bool = False) -> Dict[str, Any]:
         """CREATE OR REPLACE TABLE exp_src_long_tbl (no CLUSTER BY /
-        PARTITION BY for now). A straight materialization of
-        exp_src_long_vw — no ref table, no join, no gap-filling —
-        so it holds what's physically present across every src_vw
-        (from start_year onward, the lower bound exp_src_long_vw
-        applies). Reads exp_src_long_vw, so build_src_view() must
-        already have been run successfully. Always a full rebuild.
+        PARTITION BY for now): a straight materialization of src_long_vw
+        — no ref table, no join, no gap-filling — so it holds what's
+        physically present across every src_vw in it (from start_year
+        onward, the lower bound src_long_vw applies). Always a full
+        rebuild. The views are evaluated here for the first time, so an
+        error inside one src_*_vw surfaces in this step.
         """
         final_query = self._build_src_table_query()
 
         if not confirm_apply:
             print(
-                f"[DRY RUN] build_src_table(): would (re)build `{self.src_table_name}`. "
-                f"Set confirm_apply=True to execute."
+                f"[DRY RUN] build_src_table(): would (re)build `{self.src_table_name}` "
+                f"from `{self.src_view_name}`. Set confirm_apply=True to execute."
             )
             return {"sql": final_query}
 
@@ -623,10 +522,6 @@ class ExportPipeline:
         result["step"] = STEP_BUILD_SRC_TABLE
         result["object_name"] = self.src_table_name
         return result
-
-    # ------------------------------------------------------------------
-    # SRC step 3 — export exp_src_long_tbl to GCS (sharded Avro files)
-    # ------------------------------------------------------------------
 
     def export_src_to_gcs(self, confirm_apply: bool = False) -> Dict[str, Any]:
         """Exports exp_src_long_tbl as Avro file(s) under
@@ -652,22 +547,21 @@ class ExportPipeline:
         )
 
     def run_src(self, confirm_apply: bool = False) -> pd.DataFrame:
-        """build_src_view -> build_src_table -> export_src_to_gcs,
-        stopping at the first failure. Calls validate_src() first.
-        Nothing is executed until confirm_apply=True; by default this
-        only validates and prints the plan (use each step's own dry run
-        for SQL detail)."""
+        """build_src_table -> export_src_to_gcs, stopping at the first
+        failure. Calls validate_src() first. Nothing is executed until
+        confirm_apply=True; by default this only validates and prints the
+        plan."""
         self.validate_src()
 
         if not confirm_apply:
             print(
-                "[DRY RUN] run_src(): would run build_src_view -> build_src_table -> "
-                f"export_src_to_gcs() -> '{self._src_export_uri}'. Set confirm_apply=True to execute."
+                f"[DRY RUN] run_src(): would run build_src_table (`{self.src_view_name}` -> "
+                f"`{self.src_table_name}`) -> export_src_to_gcs() -> '{self._src_export_uri}'. "
+                "Set confirm_apply=True to execute."
             )
             return pd.DataFrame()
 
         return self._run_sequence([
-            ("build_src_view", self.build_src_view),
             ("build_src_table", self.build_src_table),
             ("export_src_to_gcs", self.export_src_to_gcs),
         ])
