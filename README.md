@@ -34,7 +34,7 @@ Generic class for syncing a Google Sheet (human-edited config) with a BigQuery c
 
 ### `py/source_pipeline.py` — `SourcePipeline`
 
-Executor for the source ingestion stage: pulls/caches the source config table, then for a given `afs_source_code` — checks GCS for an existing version, downloads the raw file, hands it to a processor, uploads the resulting Parquet to GCS, creates/refreshes a BigQuery external table, writes a run log, and (on success) writes back to the config table.
+Executor for the source ingestion stage: pulls/caches the source config table, then for a given `afs_source_code` — downloads the raw file, hands it to a processor, compares the resulting Parquet's column names with the file already on GCS, uploads it (overwriting `{agency}/{afs_source_code}.parquet`), recreates the BigQuery external table, writes a run log, and (on success) writes back to the config table. If columns are missing vs GCS, nothing is uploaded and the run ends as `SCHEMA_MISMATCH`; `force=True` uploads anyway.
 
 It never imports `source_processors.py` — processor classes are looked up at runtime through a `processor_registry` dict passed into the constructor, keeping the two modules decoupled.
 

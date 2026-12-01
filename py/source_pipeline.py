@@ -3,9 +3,22 @@
 
 SourcePipeline — the source-stage ETL. For each `afs_source_code` in the
 source config table: download the raw file -> let its processor turn it
-into Parquet -> upload it to GCS -> (re)build the BigQuery external table
-`src_{afs_source_code}_exttbl` on top of it -> log the run -> on success,
-write `afs_source_ingested_at` back to the config table.
+into Parquet -> compare its columns with the file already on GCS -> upload
+it to GCS (overwriting `{agency}/{afs_source_code}.parquet`) -> (re)build
+the BigQuery external table `src_{afs_source_code}_exttbl` on top of it ->
+log the run -> on success, write `afs_source_ingested_at` back to the
+config table.
+
+Column check (column names only; order is ignored, and every column is a
+string anyway, so types are not compared):
+- no file on GCS yet          -> upload (first upload).
+- same columns                -> upload.
+- only new columns            -> upload; the new columns are noted in the
+                                 result message.
+- columns missing vs GCS      -> SCHEMA_MISMATCH: nothing is uploaded and
+  (dropped or renamed)           the external table is left as it is,
+                                 unless force=True, which uploads anyway
+                                 and notes the difference in the message.
 
 Environment-free: every project-specific value (config / log table ids,
 the dataset the external tables are created in, the GCS location, the
@@ -44,6 +57,8 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 from urllib.parse import urlparse
 
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 import requests
 from tqdm.notebook import tqdm
 from google.cloud import bigquery, storage
@@ -58,6 +73,13 @@ RESULT_COLUMNS = [
     "execution_time", "afs_source_code", "afs_source_updated_at", "afs_source_ingested_at",
     "gcs_uri", "bq_table_id", "status", "message",
 ]
+
+# Every status a run can end with, in the order run_batch() reports them.
+STATUSES = ("SUCCESS", "SCHEMA_MISMATCH", "FAILED")
+
+# Size of a Parquet file's trailer: 4-byte little-endian footer length + b"PAR1".
+_PARQUET_TRAILER_SIZE = 8
+_PARQUET_MAGIC = b"PAR1"
 
 # Some sites (e.g. agincentives.org) reject requests' default
 # python-requests User-Agent with a 403, so every download sends browser
@@ -135,7 +157,8 @@ class SourcePipeline:
         cfg_table_id / log_table_id: full table ids. The log table is
             created on the first run if it doesn't exist.
         gcs_base_uri: `gs://bucket[/prefix]` the Parquet files are uploaded
-            under, as `{agency}/{afs_source_code}-{version}.parquet`.
+            under, as `{agency}/{afs_source_code}.parquet` (overwritten on
+            every successful run).
         local_dir: local working folder; each source gets its own
             `{local_dir}/{afs_source_code}/` subfolder.
         processor_registry: `afs_source_code -> processor class` mapping.
@@ -202,10 +225,10 @@ class SourcePipeline:
 
         row = self._get_config_row()  # raises on config problems
         agency = row.get("agency") or self.default_agency
-        version = self._resolve_version(row)
-        # `{agency}/{afs_source_code}-{version}.parquet`: agency groups the
-        # files by publisher, afs_source_code pins the exact source.
-        self.gcs_blob_name = f"{self.gcs_prefix}{agency}/{afs_source_code}-{version}.parquet"
+        # `{agency}/{afs_source_code}.parquet`: agency groups the files by
+        # publisher, afs_source_code pins the exact source. No version in
+        # the name: each run overwrites the same file.
+        self.gcs_blob_name = f"{self.gcs_prefix}{agency}/{afs_source_code}.parquet"
 
     def _require_afs_source_code(self) -> str:
         if not self.afs_source_code:
@@ -228,15 +251,6 @@ class SourcePipeline:
             raise ValueError(f"afs_source_code '{code}' has no 'download_url'.")
         return row
 
-    @staticmethod
-    def _resolve_version(row: pd.Series) -> str:
-        """The source's publish date as the version; falls back to the
-        current timestamp so two runs never overwrite each other's file."""
-        dt = pd.to_datetime(row.get("afs_source_updated_at"), errors="coerce")
-        if pd.notnull(dt):
-            return dt.strftime("%Y%m%d")
-        return datetime.now().strftime("%Y%m%d%H%M%S")
-
     def _build_afs_src_lst(self, row: pd.Series, afs_source_ingested_at: str) -> Dict[str, str]:
         """Provenance columns appended to every output row (agency is only
         used for the GCS folder, so it doesn't travel with the data)."""
@@ -254,11 +268,72 @@ class SourcePipeline:
         self._require_afs_source_code()
         return f"gs://{self.bucket_name}/{self.gcs_blob_name}"
 
-    def check_gcs_version_exists(self) -> bool:
-        """Side-effect-free check: is the current version already on GCS?
-        Only reports; run() decides whether to skip."""
+    def get_gcs_columns(self) -> Optional[List[str]]:
+        """Column names of the current source's Parquet file on GCS, or None
+        if there is no file yet. Side-effect-free.
+
+        Only the file's footer (where Parquet keeps its schema) is
+        downloaded, with two small range requests, never the data itself.
+        """
         self._require_afs_source_code()
-        return self.gcs_client.bucket(self.bucket_name).blob(self.gcs_blob_name).exists()
+        blob = self.gcs_client.bucket(self.bucket_name).get_blob(self.gcs_blob_name)
+        if blob is None:
+            return None
+
+        uri = self.get_gcs_uri()
+        if blob.size is None or blob.size < len(_PARQUET_MAGIC) + _PARQUET_TRAILER_SIZE:
+            raise ValueError(f"{uri} is too small to be a Parquet file ({blob.size} bytes).")
+
+        trailer = blob.download_as_bytes(start=blob.size - _PARQUET_TRAILER_SIZE)
+        if trailer[4:] != _PARQUET_MAGIC:
+            raise ValueError(f"{uri} is not a Parquet file (no PAR1 trailer).")
+        footer_len = int.from_bytes(trailer[:4], "little")
+        footer_start = blob.size - _PARQUET_TRAILER_SIZE - footer_len
+        if footer_start < len(_PARQUET_MAGIC):
+            raise ValueError(f"{uri} has an invalid Parquet footer length ({footer_len}).")
+
+        # Footer + trailer, behind a leading magic, is all pyarrow needs to
+        # read the schema.
+        tail = blob.download_as_bytes(start=footer_start)
+        return pq.read_schema(pa.BufferReader(_PARQUET_MAGIC + tail)).names
+
+    def check_schema_against_gcs(self, parquet_path: str, force: bool = False) -> Tuple[bool, str]:
+        """Compare the local Parquet's column names with the file already on
+        GCS. Returns (upload, message): whether to upload, and a note for
+        the result message ("" when there is nothing to note).
+
+        Order is ignored. Columns on GCS that the local file lacks (dropped
+        or renamed) block the upload unless force=True; columns that are
+        only new never block it.
+        """
+        code = self._require_afs_source_code()
+        gcs_columns = self.get_gcs_columns()
+        if gcs_columns is None:
+            return True, "First upload: no existing file on GCS."
+
+        local_columns = pq.read_schema(parquet_path).names
+        local_set, gcs_set = set(local_columns), set(gcs_columns)
+        missing = [c for c in gcs_columns if c not in local_set]
+        added = [c for c in local_columns if c not in gcs_set]
+
+        diff = "; ".join(
+            part for part in (
+                f"columns missing vs GCS: {missing}" if missing else "",
+                f"new columns: {added}" if added else "",
+            ) if part
+        )
+        if not missing:
+            return True, diff  # same columns, or only new ones
+
+        if not force:
+            message = f"Schema mismatch with {self.get_gcs_uri()}, upload skipped: {diff}"
+            print(f"WARNING: {message}")
+            return False, message
+
+        message = (f"Schema changed, overwritten because force=True: {diff}. "
+                   f"src_{code}_vw may need to be rebuilt.")
+        print(f"WARNING: {message}")
+        return True, message
 
     def upload_to_gcs(self, local_file_path: str) -> None:
         self._require_afs_source_code()
@@ -352,7 +427,12 @@ class SourcePipeline:
 
     def build_external_parquet_table(self) -> bigquery.Table:
         """Drop and recreate `src_{afs_source_code}_exttbl` on the current
-        GCS file. Parquet carries its own schema, so none is configured."""
+        GCS file. Parquet carries its own schema, so none is configured.
+
+        The GCS path never changes, but BigQuery stores the schema it
+        inferred when the table was created, so the table is recreated on
+        every upload to pick up column changes. This only touches metadata:
+        no data is scanned or billed."""
         self._require_afs_source_code()
         external_config = bigquery.ExternalConfig("PARQUET")
         external_config.source_uris = [self.get_gcs_uri()]
@@ -428,9 +508,11 @@ class SourcePipeline:
         """Run the whole flow for the current source and return the result
         (the same dict that is written to the log table).
 
-        - force=False skips the source (SKIPPED) when its current version
-          is already on GCS; force=True re-runs it anyway. The local file
-          cache is not affected by force.
+        - Every run downloads, transforms and compares columns with the
+          file on GCS (see the module docstring). Columns missing vs GCS
+          end the run as SCHEMA_MISMATCH (nothing uploaded, config not
+          written back); force=True uploads and rebuilds the table anyway.
+          The local file cache is not affected by force.
         - Errors while running are caught, recorded as FAILED and logged.
           Config problems raise (see the module docstring).
         - cleanup=True removes the local files afterwards, whatever the
@@ -443,22 +525,22 @@ class SourcePipeline:
         gcs_uri = bq_table_id = afs_source_ingested_at = ""
 
         try:
-            if not force and self.check_gcs_version_exists():
-                status = "SKIPPED"
-                message = f"{self.get_gcs_uri()} already exists"
-            else:
-                self.download()
-                afs_source_ingested_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                processor = self.build_processor(afs_source_ingested_at)
-                print(f"Transforming with {processor.__class__.__name__}...")
-                parquet_path = processor.process()
+            self.download()
+            afs_source_ingested_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            processor = self.build_processor(afs_source_ingested_at)
+            print(f"Transforming with {processor.__class__.__name__}...")
+            parquet_path = processor.process()
 
+            upload, message = self.check_schema_against_gcs(parquet_path, force=force)
+            if upload:
                 self.upload_to_gcs(parquet_path)
                 table = self.build_external_parquet_table()
 
                 status = "SUCCESS"
                 gcs_uri = self.get_gcs_uri()
                 bq_table_id = table.full_table_id
+            else:
+                status = "SCHEMA_MISMATCH"
         except Exception as exc:  # noqa: BLE001 - any failure here is a FAILED run, logged below
             status, message = "FAILED", str(exc)
 
@@ -529,5 +611,5 @@ class SourcePipeline:
         df = pd.DataFrame(results, columns=RESULT_COLUMNS)
         counts = df["status"].value_counts().to_dict()
         print(f"\nBatch finished: {len(df)} source(s) — "
-              + ", ".join(f"{s}: {counts.get(s, 0)}" for s in ("SUCCESS", "SKIPPED", "FAILED")))
+              + ", ".join(f"{s}: {counts.get(s, 0)}" for s in STATUSES))
         return df
