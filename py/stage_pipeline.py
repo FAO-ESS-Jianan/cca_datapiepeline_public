@@ -12,38 +12,53 @@ Google Sheet side of the config lifecycle (`cfg_stage_gstbl`,
 has already been synced; it never creates or modifies that table's
 structure.
 
-Environment-free: the dataset and the config / log table ids are passed
-in by the caller. Table ids are always full ids (`project.dataset.table`),
-dataset ids are `project.dataset`. `src_{afs_source_code}_vw` is read from
-and `stg_{afs_source_code}_tbl` is written to `dataset_id`.
+Environment-free: the dataset and the config / log / scope table ids are
+passed in by the caller. Table ids are always full ids
+(`project.dataset.table`), dataset ids are `project.dataset`.
+`src_{afs_source_code}_vw` is read from, and `stg_{afs_source_code}_tbl`
+plus the build_long() objects are written to, `dataset_id`.
 
 Status lifecycle reminder (for context — only the DRAFT -> REVIEW step
-below is actually performed by this class):
+below is actually performed by this class, and only by update()):
 
-    DRAFT --(this class, update() / reconstruct())--> REVIEW --(human review in Sheet,
+    DRAFT --(this class, update())--> REVIEW --(human review in Sheet,
     then ConfigSheetSyncer.push())--> ACTIVE --(manual)--> INACTIVE
     --(manual)--> DELETED
 
-Two entry points, matching two distinct operational flows:
+Three entry points:
 
 - `update()`      — status DRAFT only. Writes each DRAFT afs_uid's data
                      into its `stg_tbl` (CREATE if the table doesn't
                      exist yet; otherwise DELETE that afs_uid's old rows
                      + INSERT in one transaction, so re-running is safe).
                      On success, promotes the affected DRAFT rows to
-                     REVIEW.
+                     REVIEW. Meant for the stage notebook (adding and
+                     checking new sub_indicators), not the main run.
 
-- `reconstruct()` — status ACTIVE / REVIEW / DRAFT. Rebuilds the
-                     `stg_tbl` of the given sources (or all of them)
-                     from scratch (CREATE OR REPLACE) when an
-                     upstream data source has changed. INACTIVE rows are
-                     not included, so their data drops out of the rebuilt
-                     table. On success, promotes the affected DRAFT rows
-                     to REVIEW; ACTIVE / REVIEW rows are left as they are.
+- `reconstruct()` — status ACTIVE / REVIEW only. Rebuilds the `stg_tbl`
+                     of the given sources (or all of them) from scratch
+                     (CREATE OR REPLACE). DRAFT and INACTIVE rows are not
+                     included, so their data drops out of the rebuilt
+                     table. Never changes any status.
 
-DRAFT -> REVIEW is the only status transition this class ever performs.
+- `build_long()`  — status ACTIVE / REVIEW only, always every source.
+                     Combines every `stg_{code}_tbl` into one gap-filled
+                     long table, in four steps (stops at the first
+                     failure):
+                       1. VIEW  stg_ref_m49_uid_year_vw  scope area x afs_uid x year grid
+                       2. VIEW  stg_union_vw             UNION ALL of every stg_{code}_tbl
+                       3. VIEW  stg_long_vw              grid LEFT JOIN union, + unmatched
+                                                         rows, + indicator taxonomy
+                       4. TABLE stg_long_tbl             stg_long_vw materialized
+                     All the logic lives in the views; only step 4 reads
+                     data. Never changes any status. Run it after a
+                     reconstruct() in which every group succeeded.
 
-Execution granularity is one BigQuery job per (stg_view, stg_tbl) group.
+DRAFT -> REVIEW, in update(), is the only status transition this class
+ever performs.
+
+Execution granularity of update() / reconstruct() is one BigQuery job
+per (stg_view, stg_tbl) group.
 `stg_view`/`stg_tbl` are not stored columns — they're derived from each
 row's `afs_source_code` as `src_{afs_source_code}_vw` /
 `stg_{afs_source_code}_tbl`, so a source view feeds exactly one `stg_tbl`
@@ -64,14 +79,15 @@ trace any row back to the run that touched it.
 All checks happen once, in `validate()`, which runs automatically when
 the class is instantiated: every cfg row except INACTIVE / DELETED is
 loaded and checked together (valid status, non-blank afs_uid /
-afs_source_code / filter_string, unique afs_uid, existing src_*_vw). Invalid rows are
-printed and skipped; `update()` / `reconstruct()` only run the rows that
+afs_source_code / filter_string, unique afs_uid, existing src_*_vw, no
+reserved afs_source_code). Invalid rows are printed and skipped;
+`update()` / `reconstruct()` / `build_long()` only use the rows that
 passed and never re-validate. Call `validate()` again (or create a new
 instance) after re-syncing the config.
 
 Nothing is executed until `confirm_apply=True` is passed explicitly;
-calling `update()` / `reconstruct()` without it returns a preview
-DataFrame of what *would* run, for review before committing.
+calling `update()` / `reconstruct()` / `build_long()` without it returns
+a preview DataFrame of what *would* run, for review before committing.
 """
 
 from __future__ import annotations
@@ -97,8 +113,40 @@ REQUIRED_CFG_COLUMNS = {
 IGNORED_STATUSES = ["INACTIVE", "DELETED"]
 
 # Every loaded row must have one of these statuses to pass validation.
-# update() runs the DRAFT subset; reconstruct() runs all of them.
+# update() runs the DRAFT subset; reconstruct() / build_long() run
+# RECONSTRUCT_STATUSES.
 RUNNABLE_STATUSES = ["DRAFT", "REVIEW", "ACTIVE"]
+
+# What reconstruct() and build_long() read. Neither changes any status.
+RECONSTRUCT_STATUSES = ["ACTIVE", "REVIEW"]
+
+# build_long() objects, all in dataset_id.
+REF_VIEW_NAME = "stg_ref_m49_uid_year_vw"
+UNION_VIEW_NAME = "stg_union_vw"
+LONG_VIEW_NAME = "stg_long_vw"
+LONG_TABLE_NAME = "stg_long_tbl"
+LONG_OBJECT_NAMES = {REF_VIEW_NAME, UNION_VIEW_NAME, LONG_VIEW_NAME, LONG_TABLE_NAME}
+
+# First afs_year of the ref grid and of stg_union_vw.
+DEFAULT_START_YEAR = 2010
+
+# Indicator taxonomy joined from cfg_stage_tbl onto stg_long_vw by afs_uid.
+TAXONOMY_COLUMNS = [
+    "afs_id",
+    "afs_outcome_code", "afs_outcome_name",
+    "afs_theme_code", "afs_theme_name",
+    "afs_subtheme_code", "afs_subtheme_name",
+    "afs_indicator_code", "afs_indicator_name",
+    "afs_subindicator_code", "afs_subindicator_name",
+]
+
+# log table `run_type` / `step` values.
+RUN_TYPE_BUILD_LONG = "BUILD_LONG"
+STEP_BUILD_STG_TBL = "BUILD_STG_TBL"          # every update() / reconstruct() group
+STEP_BUILD_REF_VW = "BUILD_REF_VW"
+STEP_BUILD_UNION_VW = "BUILD_UNION_VW"
+STEP_BUILD_LONG_VW = "BUILD_LONG_VW"
+STEP_MATERIALIZE_LONG = "MATERIALIZE_LONG"
 
 # Optional cfg column (not in REQUIRED_CFG_COLUMNS — the cfg table's
 # structure is owned by ConfigSheetSyncer, and a missing column
@@ -145,7 +193,7 @@ class StagePipeline:
 
     Instantiating the class runs validate() once: cfg_stage_tbl is read
     and checked up front, and only the rows that pass are kept for
-    update() / reconstruct().
+    update() / reconstruct() / build_long().
 
     Usage:
         pipeline = StagePipeline(
@@ -153,9 +201,12 @@ class StagePipeline:
             dataset_id="my-project.my_dataset",
             cfg_table_id="my-project.my_dataset.cfg_stage_tbl",
             log_table_id="my-project.my_dataset.log_stage_tbl",
+            scope_table_id="my-project.my_dataset.dim_ref_scope_m49_tbl",
         )
         pipeline.reconstruct(["faostat_qcl", "wb_wdi"])           # preview
-        pipeline.reconstruct(None, confirm_apply=True)            # rebuild all
+        results = pipeline.reconstruct(None, confirm_apply=True)  # rebuild all
+        if (results["job_status"] == "SUCCESS").all():
+            pipeline.build_long(confirm_apply=True)
     """
 
     def __init__(
@@ -164,18 +215,27 @@ class StagePipeline:
         dataset_id: str,
         cfg_table_id: str,
         log_table_id: str,
+        scope_table_id: Optional[str] = None,
+        start_year: int = DEFAULT_START_YEAR,
     ):
         """
         dataset_id: full dataset id (`project.dataset`) the src_*_vw views
-            are read from and the stg_*_tbl tables are written to.
+            are read from and the stg_*_tbl tables / build_long() objects
+            are written to.
         cfg_table_id: full table id of the stage config table (must exist).
         log_table_id: full table id of this pipeline's log table (created
             by validate() if it doesn't exist).
+        scope_table_id: full table id of the m49 scope table
+            (`dim_ref_scope_m49_tbl`). Only build_long() needs it, so it
+            can be left out when only update() / reconstruct() are used.
+        start_year: first afs_year of the ref grid and of stg_union_vw.
         """
         self.bq_client = bq_client
         self.dataset_id = _full_id(dataset_id, 2, "dataset_id")
         self.cfg_table_id = _full_id(cfg_table_id, 3, "cfg_table_id")
         self.log_table_id = _full_id(log_table_id, 3, "log_table_id")
+        self.scope_table_id = _full_id(scope_table_id, 3, "scope_table_id") if scope_table_id else None
+        self.start_year = int(start_year)
         self._view_columns_cache: Dict[str, List[str]] = {}
         self._cfg: pd.DataFrame = pd.DataFrame()
         self.validate()
@@ -250,17 +310,33 @@ class StagePipeline:
 
     @staticmethod
     def _log_table_schema() -> List[bigquery.SchemaField]:
+        """One row per update() / reconstruct() group, and one per
+        build_long() step that ran.
+
+        For build_long() rows, `stg_view` holds the step's input when it
+        is a single object (the scope table for BUILD_REF_VW, stg_long_vw
+        for MATERIALIZE_LONG; NULL otherwise) and `stg_tbl` the object the
+        step built. The column names are kept for compatibility with
+        existing log tables.
+
+        New columns must be NULLABLE and go at the end: _ensure_log_columns
+        appends them to an existing log table.
+        """
         return [
             bigquery.SchemaField("run_id", "STRING"),
-            bigquery.SchemaField("run_type", "STRING"),        # 'UPDATE' / 'RECONSTRUCT'
-            bigquery.SchemaField("stg_view", "STRING"),
-            bigquery.SchemaField("stg_tbl", "STRING"),
+            bigquery.SchemaField("run_type", "STRING"),        # 'UPDATE' / 'RECONSTRUCT' / 'BUILD_LONG'
+            bigquery.SchemaField("stg_view", "STRING"),        # input object
+            bigquery.SchemaField("stg_tbl", "STRING"),         # output object
             bigquery.SchemaField("afs_uid_list", "STRING", mode="REPEATED"),
             bigquery.SchemaField("job_status", "STRING"),      # 'SUCCESS' / 'FAILED'
             bigquery.SchemaField("error_message", "STRING"),
             bigquery.SchemaField("bq_job_id", "STRING"),
             bigquery.SchemaField("rows_affected", "INTEGER"),
             bigquery.SchemaField("created_at", "TIMESTAMP"),
+            # 'BUILD_STG_TBL' for update() / reconstruct() groups; the
+            # build_long() step otherwise. NULL on rows logged before this
+            # column existed (all of them update() / reconstruct() groups).
+            bigquery.SchemaField("step", "STRING"),
         ]
 
     def _create_log_table(self) -> None:
@@ -268,18 +344,35 @@ class StagePipeline:
         self.bq_client.create_table(table)
         print(f"Created log table `{self.log_table_id}`.")
 
+    def _ensure_log_columns(self) -> None:
+        """Append the columns of _log_table_schema() that an existing log
+        table doesn't have yet (e.g. `step`). Existing rows get NULL.
+
+        BigQuery may take a few minutes to accept streaming inserts into a
+        column that was just added; if the first _write_log() right after
+        this fails, it prints a warning (the run itself is unaffected)."""
+        table = self.bq_client.get_table(self.log_table_id)
+        existing = {f.name for f in table.schema}
+        missing = [f for f in self._log_table_schema() if f.name not in existing]
+        if not missing:
+            return
+        table.schema = list(table.schema) + missing
+        self.bq_client.update_table(table, ["schema"])
+        print(f"Added column(s) {[f.name for f in missing]} to log table `{self.log_table_id}`.")
+
     def validate(self) -> None:
         """All pre-flight checks, in one place. __init__ calls this
         automatically; call it again yourself only after cfg_stage_tbl
         has been re-synced (e.g. after editing the config Sheet), to
-        reload and re-check it. update() / reconstruct() never call it.
+        reload and re-check it. update() / reconstruct() / build_long()
+        never call it.
 
         1. cfg_stage_tbl must exist. This class never creates it — that
            table is owned by ConfigSheetSyncer, and a missing cfg table
            means something upstream hasn't run yet, so this raises rather
            than silently continuing.
         2. The log table is created with the schema above if it doesn't
-           exist yet.
+           exist yet; an existing one gets any missing columns appended.
         3. All cfg rows except INACTIVE / DELETED are loaded and checked
            together (see _drop_invalid_rows), so uniqueness holds across
            DRAFT, REVIEW and ACTIVE at once. Invalid rows are printed and
@@ -297,6 +390,7 @@ class StagePipeline:
             self._create_log_table()
         else:
             print(f"Log table '{self.log_table_id}' found.")
+            self._ensure_log_columns()
 
         existing = self._existing_tables()
 
@@ -391,6 +485,8 @@ class StagePipeline:
           since there's no safe way to pick one.
         - missing src_*_vw: the source view for afs_source_code doesn't
           exist in the dataset.
+        - reserved afs_source_code: its stg_{code}_tbl would have the same
+          name as a build_long() object (e.g. code "long" -> stg_long_tbl).
 
         Skipped rows are printed so they can be fixed and re-synced; they
         are never modified here (a skipped DRAFT row stays DRAFT and will
@@ -404,6 +500,9 @@ class StagePipeline:
         no_view = ~no_src & ~df_cfg["afs_source_code"].map(
             lambda code: self._stg_view_name(code) in existing_tables
         )
+        reserved = ~no_src & df_cfg["afs_source_code"].map(
+            lambda code: self._stg_tbl_name(code) in LONG_OBJECT_NAMES
+        )
 
         checks = [
             (f"status not in ({', '.join(RUNNABLE_STATUSES)})", bad_status),
@@ -412,6 +511,8 @@ class StagePipeline:
             ("blank filter_string", no_filter),
             ("duplicate afs_uid", dup_uid),
             ("missing src_{afs_source_code}_vw", no_view),
+            (f"reserved afs_source_code (stg_{{code}}_tbl would collide with {sorted(LONG_OBJECT_NAMES)})",
+             reserved),
         ]
         show_cols = ["afs_uid", "afs_source_code", "status", "filter_string"]
         for reason, mask in checks:
@@ -420,7 +521,7 @@ class StagePipeline:
                       f"Fix them and re-sync to include them:")
                 print(df_cfg.loc[mask, show_cols].to_string())
 
-        skip = bad_status | no_uid | no_src | no_filter | dup_uid | no_view
+        skip = bad_status | no_uid | no_src | no_filter | dup_uid | no_view | reserved
         return df_cfg.loc[~skip].reset_index(drop=True)
 
     # ------------------------------------------------------------------
@@ -763,9 +864,10 @@ END;"""
     # ------------------------------------------------------------------
 
     def _write_log(self, run_id: str, run_type: str, results: List[Dict[str, Any]]) -> None:
-        """Write one log table row per group, success or failure, so the
-        table doubles as a full execution history, not just an error
-        log."""
+        """Write one log table row per group (update() / reconstruct()) or
+        per step that ran (build_long()), success or failure, so the table
+        doubles as a full execution history, not just an error log.
+        Results without a `step` are update() / reconstruct() groups."""
         if not results:
             return
 
@@ -774,9 +876,10 @@ END;"""
             {
                 "run_id": run_id,
                 "run_type": run_type,
-                "stg_view": r["stg_view"],
+                "step": r.get("step") or STEP_BUILD_STG_TBL,
+                "stg_view": r.get("stg_view"),
                 "stg_tbl": r["stg_tbl"],
-                "afs_uid_list": r.get("afs_uid_list", []),
+                "afs_uid_list": [str(u) for u in (r.get("afs_uid_list") or [])],
                 "job_status": r["job_status"],
                 "error_message": r.get("error_message"),
                 "bq_job_id": r.get("bq_job_id"),
@@ -794,14 +897,14 @@ END;"""
             print(f"WARNING: failed to write {len(errors)} row(s) to {self.log_table_id}: {errors}")
 
     # ------------------------------------------------------------------
-    # Step 5 — status write-back (UPDATE and RECONSTRUCT flows)
+    # Step 5 — status write-back (UPDATE flow only)
     # ------------------------------------------------------------------
 
     def _mark_reviewed(self, successful_uids: List[str]) -> int:
-        """DRAFT -> REVIEW for the afs_uid that succeeded this run.
-        Anything not in this list (including uids from failed groups) is
-        left as DRAFT and retried the next time update() / reconstruct()
-        runs.
+        """DRAFT -> REVIEW for the afs_uid that succeeded this update()
+        run. Anything not in this list (including uids from failed groups)
+        is left as DRAFT and retried the next time update() runs.
+        reconstruct() / build_long() never call this.
 
         The validated cfg cache is updated first, then cfg_stage_tbl
         only for the uids that were actually DRAFT in the cache (ACTIVE /
@@ -857,8 +960,12 @@ END;"""
         Groups run in parallel, up to max_concurrency BigQuery jobs at a
         time (1 = one after another); see _execute_plan.
 
-        On success, promotes the affected afs_uid from DRAFT to REVIEW;
-        DRAFT rows in failed groups stay DRAFT and are retried next run.
+        On success, promotes the affected afs_uid from DRAFT to REVIEW
+        (in cfg_stage_tbl and in the cached cfg, so a later reconstruct() /
+        build_long() on the same instance includes them); DRAFT rows in
+        failed groups stay DRAFT and are retried next run. This is the
+        only method that changes a status. It doesn't rebuild
+        stg_long_tbl: run build_long() afterwards for that.
 
         Runs on the rows validate() cached at instantiation; nothing is
         re-validated here. Nothing is executed until confirm_apply=True;
@@ -911,17 +1018,18 @@ END;"""
         confirm_apply: bool = False,
         max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
     ) -> pd.DataFrame:
-        """ACTIVE / REVIEW / DRAFT rows only. Always CREATE OR REPLACE —
-        the full stg_tbl is rebuilt from current source data, no
-        appending. INACTIVE rows are excluded, so their data is dropped
-        from the rebuilt stg_tbl.
+        """ACTIVE / REVIEW rows only. Always CREATE OR REPLACE — the full
+        stg_tbl is rebuilt from current source data, no appending. DRAFT
+        and INACTIVE rows are excluded, so their data is dropped from the
+        rebuilt stg_tbl (a DRAFT row's data comes back once update() has
+        promoted it to REVIEW).
+
+        Never changes any status. Only rebuilds the stg_{code}_tbl tables:
+        stg_long_tbl is built by build_long(), which should only run when
+        every group here succeeded.
 
         Groups run in parallel, up to max_concurrency BigQuery jobs at a
         time (1 = one after another); see _execute_plan.
-
-        On success, the DRAFT afs_uid in each successfully rebuilt group
-        are promoted to REVIEW. ACTIVE / REVIEW rows keep their status,
-        and DRAFT rows in failed groups stay DRAFT.
 
         afs_source_codes=None rebuilds every (stg_view, stg_tbl) group
         found; pass one afs_source_code or a list of them to rebuild only
@@ -935,14 +1043,15 @@ END;"""
         that would run.
         """
         codes = self._normalize_codes(afs_source_codes)
-        df_cfg = self._runnable_cfg(RUNNABLE_STATUSES, afs_source_codes=codes)
+        df_cfg = self._runnable_cfg(RECONSTRUCT_STATUSES, afs_source_codes=codes)
         if codes is not None:
             found = set(df_cfg["afs_source_code"]) if not df_cfg.empty else set()
             unknown = [c for c in codes if c not in found]
             if unknown:
-                print(f"WARNING: no validated cfg rows for {len(unknown)} afs_source_code(s), skipped: {unknown}")
+                print(f"WARNING: no validated ACTIVE / REVIEW cfg rows for {len(unknown)} "
+                      f"afs_source_code(s), skipped: {unknown}")
         if df_cfg.empty:
-            print("No validated cfg rows selected. Nothing to reconstruct.")
+            print("No validated ACTIVE / REVIEW cfg rows selected. Nothing to reconstruct.")
             return pd.DataFrame()
 
         plan = self._build_query_plan(df_cfg)
@@ -963,14 +1072,314 @@ END;"""
 
         self._write_log(run_id, "RECONSTRUCT", results)
 
-        successful_uids = [
-            uid
-            for r in results if r["job_status"] == "SUCCESS"
-            for uid in r["afs_uid_list"]
-        ]
-        n_updated = self._mark_reviewed(successful_uids)
-        print(f"[{run_id}] Marked {n_updated} row(s) DRAFT -> REVIEW.")
+        n_failed = sum(r["job_status"] != "SUCCESS" for r in results)
+        if n_failed:
+            print(f"[{run_id}] {n_failed} group(s) failed: don't run build_long() until they succeed.")
+        return pd.DataFrame(results)
 
+    # ------------------------------------------------------------------
+    # Public entry point — BUILD_LONG (every stg_{code}_tbl -> stg_long_tbl)
+    # ------------------------------------------------------------------
+
+    def _long_inputs(self) -> Dict[str, Any]:
+        """What build_long() is built from: the validated ACTIVE / REVIEW
+        rows cached by validate(). Raises if anything is missing, before
+        any step runs:
+
+        - no scope_table_id, or the scope table doesn't exist;
+        - no validated ACTIVE / REVIEW rows;
+        - a source with ACTIVE / REVIEW rows has no stg_{code}_tbl (it has
+          never been built, or was dropped) — run reconstruct() for it.
+
+        Returns {"uids": [...], "uids_by_code": {afs_source_code: [...]}}.
+        """
+        if not self.scope_table_id:
+            raise RuntimeError("build_long() needs scope_table_id: pass it to StagePipeline(...).")
+        if not self._table_exists(self.scope_table_id):
+            raise RuntimeError(f"Scope table '{self.scope_table_id}' not found.")
+
+        df_cfg = self._runnable_cfg(RECONSTRUCT_STATUSES)
+        if df_cfg.empty:
+            raise RuntimeError("No validated ACTIVE / REVIEW cfg rows: nothing to build stg_long_tbl from.")
+
+        uids_by_code = {
+            code: sorted({str(u) for u in group["afs_uid"]})
+            for code, group in df_cfg.groupby("afs_source_code")
+        }
+        existing = self._existing_tables()
+        missing = sorted(
+            self._stg_tbl_name(code) for code in uids_by_code
+            if self._stg_tbl_name(code) not in existing
+        )
+        if missing:
+            raise RuntimeError(
+                f"{len(missing)} stg_tbl fed by ACTIVE / REVIEW cfg rows don't exist; "
+                f"run reconstruct() for them first: {missing}"
+            )
+        return {
+            "uids": sorted({u for uids in uids_by_code.values() for u in uids}),
+            "uids_by_code": uids_by_code,
+        }
+
+    def _uid_array(self, uids: List[str]) -> str:
+        """SQL array literal of afs_uid, for `afs_uid IN UNNEST(...)`.
+        Views can't take query parameters, so the validated uid list is
+        written into the view SQL itself."""
+        return "[" + ", ".join(self._format_value(u) for u in uids) + "]"
+
+    def _ref_view_query(self, uids: List[str]) -> str:
+        """Every scope area x every validated ACTIVE / REVIEW afs_uid x
+        every year from start_year to the current year (computed when the
+        view is read, so it follows the calendar without a rebuild)."""
+        return f"""WITH years AS (
+  SELECT year AS afs_year
+  FROM UNNEST(GENERATE_ARRAY({self.start_year}, EXTRACT(YEAR FROM CURRENT_DATE()))) AS year
+),
+areas AS (
+  SELECT
+    m49_code AS afs_m49_code,
+    area_name AS afs_area_name
+  FROM `{self.scope_table_id}`
+),
+indicators AS (
+  SELECT afs_uid
+  FROM UNNEST({self._uid_array(uids)}) AS afs_uid
+)
+SELECT
+  areas.*,
+  indicators.afs_uid,
+  years.afs_year
+FROM indicators
+CROSS JOIN areas
+CROSS JOIN years"""
+
+    def _union_view_query(self, uids_by_code: Dict[str, List[str]]) -> str:
+        """UNION ALL of every stg_{code}_tbl fed by ACTIVE / REVIEW rows,
+        keeping only afs_year >= start_year and that source's validated
+        ACTIVE / REVIEW afs_uid (so rows of a uid that has since become
+        DRAFT / INACTIVE, still sitting in a stg_tbl that wasn't rebuilt,
+        are left out). UNION ALL is positional: every stg_tbl must have the
+        same columns in the same order."""
+        selects = [
+            f"SELECT * FROM `{self._table_fqn(self._stg_tbl_name(code))}`\n"
+            f"WHERE afs_year >= {self.start_year} AND afs_uid IN UNNEST({self._uid_array(uids)})"
+            for code, uids in sorted(uids_by_code.items())
+        ]
+        return "\nUNION ALL\n".join(selects)
+
+    def _long_view_query(self, uids: List[str], ref_source: str, union_source: str) -> str:
+        """The gap-filled long table: ref grid LEFT JOIN union on
+        (afs_m49_code, afs_uid, afs_year), UNION ALL the union rows that
+        match no grid row, then LEFT JOIN the indicator taxonomy from
+        cfg_stage_tbl on afs_uid.
+
+        `matched` is the gap-filled grid: one row per grid combination,
+        with the stg columns NULL where there's no data. `unmatched` holds
+        the stg rows with no grid combination (afs_m49_code not in scope,
+        or a year after the current one), so they still surface instead
+        of being dropped; afs_year is the null check since it's never NULL
+        in the grid. Both halves select the same column list (keys, then
+        grid columns, then stg columns), so the UNION ALL lines up.
+
+        ref_source / union_source are what to read the grid and the union
+        from: the two views (`...`), or their SELECTs in parentheses, so
+        the whole query can be dry-run before the views exist. Column
+        names must not overlap between grid, stg and taxonomy columns
+        beyond the join keys.
+        """
+        statuses = ", ".join(self._format_value(s) for s in RECONSTRUCT_STATUSES)
+        taxonomy = ",\n    ".join(TAXONOMY_COLUMNS[:1] + ["afs_uid"] + TAXONOMY_COLUMNS[1:])
+        return f"""WITH matched AS (
+  SELECT
+    ref.afs_m49_code,
+    ref.afs_uid,
+    ref.afs_year,
+    ref.* EXCEPT (afs_m49_code, afs_uid, afs_year),
+    stg.* EXCEPT (afs_m49_code, afs_uid, afs_year)
+  FROM {ref_source} AS ref
+  LEFT JOIN {union_source} AS stg
+    ON ref.afs_m49_code = stg.afs_m49_code
+    AND ref.afs_uid = stg.afs_uid
+    AND ref.afs_year = stg.afs_year
+),
+unmatched AS (
+  SELECT
+    stg.afs_m49_code,
+    stg.afs_uid,
+    stg.afs_year,
+    ref.* EXCEPT (afs_m49_code, afs_uid, afs_year),
+    stg.* EXCEPT (afs_m49_code, afs_uid, afs_year)
+  FROM {union_source} AS stg
+  LEFT JOIN {ref_source} AS ref
+    ON ref.afs_m49_code = stg.afs_m49_code
+    AND ref.afs_uid = stg.afs_uid
+    AND ref.afs_year = stg.afs_year
+  WHERE ref.afs_year IS NULL
+),
+joined AS (
+  SELECT * FROM matched
+  UNION ALL
+  SELECT * FROM unmatched
+),
+indicators AS (
+  SELECT DISTINCT
+    {taxonomy}
+  FROM `{self.cfg_table_id}`
+  WHERE status IN ({statuses})
+    AND afs_uid IN UNNEST({self._uid_array(uids)})
+)
+SELECT
+  joined.*,
+  indicators.* EXCEPT (afs_uid)
+FROM joined
+LEFT JOIN indicators
+  ON joined.afs_uid = indicators.afs_uid"""
+
+    def _long_plan(self) -> List[Dict[str, Any]]:
+        """The four build_long() steps, in order. Each item has the log
+        fields (step, stg_view = input, stg_tbl = output, afs_uid_list),
+        the statement to run (`sql`), a standalone SELECT to dry-run
+        (`dry_run_sql`; None for MATERIALIZE_LONG, whose SELECT is the
+        BUILD_LONG_VW one) and whether to count the output's rows."""
+        inputs = self._long_inputs()
+        uids = inputs["uids"]
+
+        ref_select = self._ref_view_query(uids)
+        union_select = self._union_view_query(inputs["uids_by_code"])
+        long_select = self._long_view_query(
+            uids, f"`{self._table_fqn(REF_VIEW_NAME)}`", f"`{self._table_fqn(UNION_VIEW_NAME)}`"
+        )
+        long_select_standalone = self._long_view_query(
+            uids, f"(\n{ref_select}\n)", f"(\n{union_select}\n)"
+        )
+
+        def view_sql(name: str, select: str) -> str:
+            return f"CREATE OR REPLACE VIEW `{self._table_fqn(name)}` AS\n{select}"
+
+        return [
+            {"step": STEP_BUILD_REF_VW, "stg_view": self.scope_table_id, "stg_tbl": REF_VIEW_NAME,
+             "afs_uid_list": uids, "sql": view_sql(REF_VIEW_NAME, ref_select),
+             "dry_run_sql": ref_select, "count_rows": False},
+            {"step": STEP_BUILD_UNION_VW, "stg_view": None, "stg_tbl": UNION_VIEW_NAME,
+             "afs_uid_list": [], "sql": view_sql(UNION_VIEW_NAME, union_select),
+             "dry_run_sql": union_select, "count_rows": False},
+            {"step": STEP_BUILD_LONG_VW, "stg_view": None, "stg_tbl": LONG_VIEW_NAME,
+             "afs_uid_list": [], "sql": view_sql(LONG_VIEW_NAME, long_select),
+             "dry_run_sql": long_select_standalone, "count_rows": False},
+            {"step": STEP_MATERIALIZE_LONG, "stg_view": LONG_VIEW_NAME, "stg_tbl": LONG_TABLE_NAME,
+             "afs_uid_list": [],
+             "sql": (f"CREATE OR REPLACE TABLE `{self._table_fqn(LONG_TABLE_NAME)}` AS\n"
+                     f"SELECT * FROM `{self._table_fqn(LONG_VIEW_NAME)}`\n"
+                     f"ORDER BY afs_m49_code, afs_id, afs_year"),
+             "dry_run_sql": None, "count_rows": True},
+        ]
+
+    def _run_long_step(self, item: Dict[str, Any], run_id: Optional[str] = None) -> Dict[str, Any]:
+        """Run one _long_plan() item. Never raises: a failure is returned
+        as a FAILED result, like _collect_group."""
+        result: Dict[str, Any] = {
+            "step": item["step"],
+            "stg_view": item["stg_view"],
+            "stg_tbl": item["stg_tbl"],
+            "afs_uid_list": item["afs_uid_list"],
+            "job_status": "FAILED",
+            "error_message": None,
+            "bq_job_id": None,
+            "rows_affected": None,
+        }
+        labels = {"afs_pipeline": "stage", "afs_run_type": RUN_TYPE_BUILD_LONG.lower()}
+        if run_id:
+            labels["afs_run_id"] = run_id
+        job = None
+        try:
+            job = self.bq_client.query(item["sql"], job_config=bigquery.QueryJobConfig(labels=labels))
+            job.result()
+            result["bq_job_id"] = job.job_id
+            result["job_status"] = "SUCCESS"
+            if item["count_rows"]:
+                result["rows_affected"] = self.bq_client.get_table(self._table_fqn(item["stg_tbl"])).num_rows
+        except Exception as exc:  # noqa: BLE001 - one failed step is a FAILED result, see docstring
+            if job is not None:
+                result["bq_job_id"] = job.job_id
+            result["error_message"] = self._format_error(exc)
+        return result
+
+    def _long_step(self, step: str, confirm_apply: bool) -> Dict[str, Any]:
+        """Shared body of the four public step methods: preview (the SQL)
+        or run one step on its own. Single steps are not logged; only
+        build_long() writes to the log table."""
+        item = next(i for i in self._long_plan() if i["step"] == step)
+        if not confirm_apply:
+            print(f"[DRY RUN] {step}: would create or replace `{item['stg_tbl']}`. "
+                  f"Set confirm_apply=True to execute.")
+            return {"stg_tbl": item["stg_tbl"], "sql": item["sql"]}
+        result = self._run_long_step(item)
+        print(f"{step} -> {result['job_status']}"
+              + (f": {result['error_message']}" if result["job_status"] != "SUCCESS" else ""))
+        return result
+
+    def build_ref_view(self, confirm_apply: bool = False) -> Dict[str, Any]:
+        """Step 1 of build_long(): VIEW stg_ref_m49_uid_year_vw."""
+        return self._long_step(STEP_BUILD_REF_VW, confirm_apply)
+
+    def build_union_view(self, confirm_apply: bool = False) -> Dict[str, Any]:
+        """Step 2 of build_long(): VIEW stg_union_vw."""
+        return self._long_step(STEP_BUILD_UNION_VW, confirm_apply)
+
+    def build_long_view(self, confirm_apply: bool = False) -> Dict[str, Any]:
+        """Step 3 of build_long(): VIEW stg_long_vw. Needs steps 1-2."""
+        return self._long_step(STEP_BUILD_LONG_VW, confirm_apply)
+
+    def materialize_long(self, confirm_apply: bool = False) -> Dict[str, Any]:
+        """Step 4 of build_long(): TABLE stg_long_tbl from stg_long_vw.
+        Needs steps 1-3. The only step that reads (and bills) data."""
+        return self._long_step(STEP_MATERIALIZE_LONG, confirm_apply)
+
+    def build_long(self, confirm_apply: bool = False) -> pd.DataFrame:
+        """Build stg_long_tbl from every stg_{code}_tbl, always in full:
+        build_ref_view -> build_union_view -> build_long_view ->
+        materialize_long, stopping at the first failure. See the module
+        docstring for what each object holds.
+
+        Reads the validated ACTIVE / REVIEW rows; never changes any
+        status. Raises before anything runs if the scope table, the
+        validated rows or any stg_{code}_tbl they need is missing (see
+        _long_inputs). Run it only after a reconstruct() in which every
+        group succeeded — it doesn't check that itself.
+
+        Without confirm_apply=True, returns a preview: one row per step
+        with its SQL and a free BigQuery dry run (steps 1-3; step 3 is
+        dry-run with steps 1-2 inlined, so it works before the views
+        exist). With it, every step that ran is logged (run_type
+        BUILD_LONG) and returned.
+        """
+        plan = self._long_plan()  # raises on missing inputs, before anything runs
+
+        if not confirm_apply:
+            preview = pd.DataFrame(plan)
+            preview["dry_run_error"] = [
+                self._dry_run_error(i["dry_run_sql"]) if i["dry_run_sql"] else None for i in plan
+            ]
+            n_failed = int(preview["dry_run_error"].notna().sum())
+            print(f"[DRY RUN] build_long(): {len(plan)} step(s) -> `{LONG_TABLE_NAME}`, "
+                  f"{len(plan[0]['afs_uid_list'])} afs_uid. Set confirm_apply=True to execute.")
+            if n_failed:
+                print(f"WARNING: {n_failed} step(s) failed the BigQuery dry run — see dry_run_error.")
+            return preview[["step", "stg_tbl", "dry_run_error", "sql"]]
+
+        run_id = self._new_run_id()
+        results: List[Dict[str, Any]] = []
+        for n, item in enumerate(plan, start=1):
+            print(f"[{run_id}] {RUN_TYPE_BUILD_LONG} {n}/{len(plan)}: {item['step']} -> {item['stg_tbl']}...")
+            result = self._run_long_step(item, run_id)
+            results.append(result)
+            print(f"  -> {result['job_status']}"
+                  + (f": {result['error_message']}" if result["job_status"] != "SUCCESS" else ""))
+            if result["job_status"] != "SUCCESS":
+                print(f"[{run_id}] Stopped at step {n}/{len(plan)}; `{LONG_TABLE_NAME}` was not rebuilt.")
+                break
+
+        self._write_log(run_id, RUN_TYPE_BUILD_LONG, results)
         return pd.DataFrame(results)
 
     # ------------------------------------------------------------------
@@ -983,7 +1392,9 @@ END;"""
         ACTIVE) feeds — e.g. every row of that source is now INACTIVE /
         DELETED, or was skipped by validate(). update() / reconstruct()
         never touch these tables, so their data stays as of their last
-        write. Nothing is dropped; this only reports.
+        write (build_long() doesn't read them either). Nothing is dropped;
+        this only reports. stg_long_tbl is not a per-source table and is
+        never listed.
 
         Based on the cfg cache from the last validate().
         """
@@ -995,6 +1406,7 @@ END;"""
             if (item.table_type != "TABLE"
                     or not (name.startswith("stg_") and name.endswith("_tbl"))
                     or name in used
+                    or name in LONG_OBJECT_NAMES
                     or self._table_fqn(name) in (self.cfg_table_id, self.log_table_id)):
                 continue
             table = self.bq_client.get_table(self._table_fqn(name))

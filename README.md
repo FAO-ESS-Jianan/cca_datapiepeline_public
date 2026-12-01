@@ -18,7 +18,7 @@ src_*_exttbl (BQ, per source)  stg_* tables (BQ)
 
 1. **Config sync** ([py/config_sheet_syncer.py](py/config_sheet_syncer.py)) — keeps a human-edited Google Sheet and its BigQuery config table in sync in both directions, with validation and a sync log.
 2. **Source ingestion** ([py/source_pipeline.py](py/source_pipeline.py), [py/source_processors.py](py/source_processors.py)) — downloads a raw source file, converts it to Parquet, uploads it to GCS, and exposes it as a BigQuery external table.
-3. **Staging** ([py/stage_pipeline.py](py/stage_pipeline.py)) — builds/refreshes `stg_*` tables from the indicator config, tracking each indicator's status through a review lifecycle.
+3. **Staging** ([py/stage_pipeline.py](py/stage_pipeline.py)) — builds/refreshes `stg_*` tables from the indicator config, tracking each indicator's status through a review lifecycle, and combines them into the gap-filled `stg_long_tbl`.
 
 ## Modules
 
@@ -63,17 +63,22 @@ Configuration problems (missing `afs_source_code`, missing `download_url`, etc.)
 
 BigQuery-only executor for the staging stage. Reads `cfg_indicator_tbl` (one row per indicator/source, with a `filter_string` column holding the ready-to-use SQL WHERE fragment), derives `stg_view`/`stg_tbl` from each row's `afs_source_code` (`src_{afs_source_code}_vw` / `stg_{afs_source_code}_tbl`), groups indicators by that pair, and executes one BigQuery job per group. Has no knowledge of the Google Sheet side — that's handled entirely by `ConfigSheetSyncer`.
 
-Status lifecycle: `DRAFT → REVIEW` (via this class) `→ ACTIVE → INACTIVE → DELETED` (manual/human steps).
+Status lifecycle: `DRAFT → REVIEW` (via `update()`, the only status change this class makes) `→ ACTIVE → INACTIVE → DELETED` (manual/human steps).
 
-- `validate()` — runs automatically on instantiation (call again only after re-syncing the config). Loads every cfg row except `INACTIVE`/`DELETED` and checks them together: status is `DRAFT`/`REVIEW`/`ACTIVE`, non-blank `afs_uid`/`afs_source_code`/`filter_string` (use `TRUE` to explicitly select every row), unique `afs_uid`, and `src_{afs_source_code}_vw` exists. Invalid rows are printed and skipped; the rest are cached, and `update()`/`reconstruct()` run only those without re-validating.
-- `update(confirm_apply=False)` — `DRAFT` rows only. Creates each `stg_tbl` if missing; otherwise replaces those `afs_uid`'s rows (`DELETE` + `INSERT` in one transaction), so re-running never duplicates data. On success, promotes affected rows `DRAFT → REVIEW` (failed groups stay `DRAFT`).
-- `reconstruct(afs_source_code=None, confirm_apply=False)` — `ACTIVE`/`REVIEW`/`DRAFT` rows (`INACTIVE` excluded). Always `CREATE OR REPLACE`, full rebuild; on success, promotes affected `DRAFT` rows to `REVIEW`.
-- `find_unused_stg_tables()` — read-only. Lists `stg_*_tbl` tables that exist but aren't fed by any validated cfg row (all rows `INACTIVE`/`DELETED` or skipped), with row count and last-modified time.
+- `validate()` — runs automatically on instantiation (call again only after re-syncing the config). Loads every cfg row except `INACTIVE`/`DELETED` and checks them together: status is `DRAFT`/`REVIEW`/`ACTIVE`, non-blank `afs_uid`/`afs_source_code`/`filter_string` (use `TRUE` to explicitly select every row), unique `afs_uid`, `src_{afs_source_code}_vw` exists, and the code isn't reserved (its `stg_{code}_tbl` mustn't collide with `stg_long_tbl`). Invalid rows are printed and skipped; the rest are cached, and `update()`/`reconstruct()`/`build_long()` use only those without re-validating. Also adds any missing column (e.g. `step`) to an existing log table.
+- `update(confirm_apply=False)` — `DRAFT` rows only. Creates each `stg_tbl` if missing; otherwise replaces those `afs_uid`'s rows (`DELETE` + `INSERT` in one transaction), so re-running never duplicates data. On success, promotes affected rows `DRAFT → REVIEW` (failed groups stay `DRAFT`). Meant for the stage notebook only, not the main run.
+- `reconstruct(afs_source_codes=None, confirm_apply=False)` — `ACTIVE`/`REVIEW` rows only (`DRAFT`/`INACTIVE` excluded). Always `CREATE OR REPLACE`, full rebuild of the selected `stg_{code}_tbl`. Never changes a status.
+- `build_long(confirm_apply=False)` — `ACTIVE`/`REVIEW` rows only, always every source. Builds `stg_long_tbl` from every `stg_{code}_tbl` in four steps that stop at the first failure: VIEW `stg_ref_m49_uid_year_vw` (scope area × `afs_uid` × year grid, needs `scope_table_id`), VIEW `stg_union_vw` (UNION ALL of the stage tables), VIEW `stg_long_vw` (gap-filled grid + unmatched rows + indicator taxonomy), TABLE `stg_long_tbl` (the view materialized — the only step that reads data). Each step is also a public method (`build_ref_view()`, `build_union_view()`, `build_long_view()`, `materialize_long()`). Raises before running if a needed `stg_tbl` or the scope table is missing. Run it only after a `reconstruct()` in which every group succeeded. Never changes a status.
+- `find_unused_stg_tables()` — read-only. Lists `stg_*_tbl` tables that exist but aren't fed by any validated cfg row (all rows `INACTIVE`/`DELETED` or skipped), with row count and last-modified time. `stg_long_tbl` is never listed.
 
-Both methods default to a dry-run preview and only execute once `confirm_apply=True` is passed. Groups write to different `stg_tbl`, so their BigQuery jobs run in parallel — up to `max_concurrency` at a time (default 10; `max_concurrency=1` runs them one after another). Each job is labelled `afs_pipeline=stage`, `afs_run_type`, `afs_run_id`, so a run can be found in `INFORMATION_SCHEMA.JOBS`. Every `(stg_view, stg_tbl)` group is logged independently, so one failing group doesn't block or roll back the others.
+All three default to a dry-run preview and only execute once `confirm_apply=True` is passed. Groups write to different `stg_tbl`, so their BigQuery jobs run in parallel — up to `max_concurrency` at a time (default 10; `max_concurrency=1` runs them one after another). Each job is labelled `afs_pipeline=stage`, `afs_run_type`, `afs_run_id`, so a run can be found in `INFORMATION_SCHEMA.JOBS`. Every `(stg_view, stg_tbl)` group and every `build_long()` step is logged (`step` column: `BUILD_STG_TBL` for groups, the step name otherwise), so one failing group doesn't block or roll back the others.
+
+### `py/export_pipeline.py` — `ExportPipeline`
+
+Exports two long tables to GCS as sharded Avro: `run_src()` builds `exp_src_long_tbl` from the `src_*_vw` views and exports it; `run_stg()` exports `stg_long_tbl` (built by `StagePipeline.build_long()`) to the unchanged `exp_stg_long_tbl/` GCS folder.
 
 ## Design notes
 
 - Each class is decoupled from its neighbors (e.g. `SourcePipeline` doesn't import `source_processors`, `StagePipeline` doesn't know about Sheets) so pieces can be tested, reused, or swapped independently.
-- Destructive or write-triggering operations (`run()` with `force=True`, `promote_tmp_to_main()`, `update()`/`reconstruct()`) require an explicit confirmation flag — nothing executes by accident from a default call.
+- Destructive or write-triggering operations (`run()` with `force=True`, `promote_tmp_to_main()`, `update()`/`reconstruct()`/`build_long()`) require an explicit confirmation flag — nothing executes by accident from a default call.
 - All BigQuery/GCS clients and credentials are constructed and injected by the calling notebook; these modules hold no auth logic of their own.
