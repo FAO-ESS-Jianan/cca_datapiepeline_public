@@ -26,13 +26,12 @@ src_*_exttbl (BQ, per source)  stg_* tables (BQ)
 
 ### `py/config_sheet_syncer.py` — `ConfigSheetSyncer`
 
-Generic class for syncing a Google Sheet (human-edited config) with a BigQuery config table. The same class backs both the source-config and indicator/stage-config workflows — only the constructor arguments differ (e.g. whether a tmp review sheet is used, which column is the row key).
+Generic class for syncing a Google Sheet (human-edited config) with a BigQuery config table. The same class backs both the source-config and indicator/stage-config workflows — only the constructor arguments differ (e.g. sheet and table names, which column is the row key).
 
 - `validate()` — checks the Sheet and BQ table are well-formed and reports column/row differences (non-blocking notes).
 - `pull(force=False)` — BigQuery → Sheet.
 - `push(force=False)` — Sheet → BigQuery external table → `cfg_table` (`CREATE OR REPLACE`).
 - `create_external_table()` — (re)points the BQ external table at the Sheet; call whenever Sheet columns change.
-- `write_to_tmp_sheet()` / `promote_tmp_to_main(confirm=True)` — optional human-review buffer before overwriting the main sheet (used by the stage/indicator config, not the source config).
 
 ### `py/source_pipeline.py` — `SourcePipeline`
 
@@ -92,5 +91,5 @@ Exports two long tables and a few reference tables to GCS: `run_src()` materiali
 ## Design notes
 
 - Each class is decoupled from its neighbors (e.g. `SourcePipeline` doesn't import `source_processors`, `StagePipeline` doesn't know about Sheets) so pieces can be tested, reused, or swapped independently.
-- Destructive or write-triggering operations (`run()` with `force=True`, `promote_tmp_to_main()`, `update()`/`reconstruct()`/`build_long()`) require an explicit confirmation flag — nothing executes by accident from a default call.
+- Destructive or write-triggering operations (`run()` with `force=True`, `update()`/`reconstruct()`/`build_long()`) require an explicit confirmation flag — nothing executes by accident from a default call.
 - All BigQuery/GCS clients and credentials are constructed and injected by the calling notebook; these modules hold no auth logic of their own.
