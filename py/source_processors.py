@@ -301,14 +301,16 @@ class WbWdiProcessor(BaseSourceProcessor):
 class AgIncentivesProcessor(BaseSourceProcessor):
     """Ag-Incentives 数据源。
 
-    解压后目录结构为 unzipped/2025/ 下有三个文件，只使用 Aggregated_NRA 2025.csv，
+    文件查找规则（递归查找，不依赖具体的子文件夹名）：
+      - 解压后（含子目录）只有一个文件：直接使用，不检查文件名，只要求是 .csv；
+      - 有多个文件：只使用文件名恰好为 TARGET_FILENAME 的那个
+        （例如 unzipped/2025/ 下有三个文件时，只用 Aggregated_NRA 2025.csv）。
     读取方式与默认 faostat 结构相同（全部按字符串读入，不做额外处理）。
-    这里递归查找目标文件，不依赖具体的子文件夹名。
 
     注：源文件中 Year / REGIONFAOCODE 等整数代码列本身就带 ".0"（如 2005.0），
     这里统一去掉：除数值列（VALUE_COLUMNS）外，所有形如 "2005.0" 的值都改成 "2005"。
     非整数（如 "12.5"）和非数字的值不受影响。数值列保持原始字符串不动。
-    数据更新年份后（如 Aggregated_NRA 2026.csv），需要同步修改 TARGET_FILENAME。
+    多文件情况下，数据更新年份后（如 Aggregated_NRA 2026.csv），需要同步修改 TARGET_FILENAME。
     """
 
     TARGET_FILENAME = "Aggregated_NRA 2025.csv"
@@ -331,23 +333,40 @@ class AgIncentivesProcessor(BaseSourceProcessor):
 
     def _find_file(self, input_path: str) -> str:
         if not os.path.isdir(input_path):
-            # 理论上下载下来是 zip，这里兜底：如果直接给的就是文件，原样使用
-            return input_path
+            # 下载下来的不是 zip，直接给的就是文件：原样使用，但要求是 csv
+            return self._require_csv(input_path)
 
-        matches = [
+        # 递归列出所有文件；跳过隐藏文件（如 .DS_Store）和 macOS 打包产生的 __MACOSX 目录
+        all_files = [
             os.path.join(root, f)
             for root, _, files in os.walk(input_path)
+            if "__MACOSX" not in root.split(os.sep)
             for f in files
-            if f == self.TARGET_FILENAME
+            if not f.startswith(".")
         ]
 
+        if len(all_files) == 1:
+            print(f"📄 解压目录下只有一个文件，直接使用: {all_files[0]}")
+            return self._require_csv(all_files[0])
+
+        matches = [p for p in all_files if os.path.basename(p) == self.TARGET_FILENAME]
+
         if not matches:
-            raise FileNotFoundError(f"在 {input_path} 及其子目录中未找到 {self.TARGET_FILENAME}")
+            raise FileNotFoundError(
+                f"在 {input_path} 及其子目录中未找到 {self.TARGET_FILENAME}，"
+                f"现有文件: {[os.path.relpath(p, input_path) for p in all_files]}"
+            )
         if len(matches) > 1:
             raise RuntimeError(f"找到多个 {self.TARGET_FILENAME}，无法确定使用哪个: {matches}")
 
         print(f"📄 使用文件: {matches[0]}")
         return matches[0]
+
+    @staticmethod
+    def _require_csv(path: str) -> str:
+        if not path.lower().endswith(".csv"):
+            raise ValueError(f"期望 .csv 文件，实际是: {path}")
+        return path
 
 
 class FishstatGlobalProductionProcessor(BaseSourceProcessor):
