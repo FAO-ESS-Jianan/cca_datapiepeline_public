@@ -43,16 +43,16 @@ Three entry points:
 
 - `build_long()`  — status ACTIVE / REVIEW only, always every source.
                      Combines every `stg_{code}_tbl` into one gap-filled
-                     long table, in four steps (stops at the first
+                     long view, in three steps (stops at the first
                      failure):
                        1. VIEW  stg_ref_m49_uid_year_vw  scope area x afs_uid x year grid
                        2. VIEW  stg_union_vw             UNION ALL of every stg_{code}_tbl
                        3. VIEW  stg_long_vw              grid LEFT JOIN union, + unmatched
                                                          rows, + indicator taxonomy
-                       4. TABLE stg_long_tbl             stg_long_vw materialized
-                     All the logic lives in the views; only step 4 reads
-                     data. Never changes any status. Run it after a
-                     reconstruct() in which every group succeeded.
+                     Only views are built: no step reads data. The view
+                     is materialized by ExportPipeline.build_stg_table()
+                     (exp_stg_long_tbl). Never changes any status. Run it
+                     after a reconstruct() in which every group succeeded.
 
 DRAFT -> REVIEW, in update(), is the only status transition this class
 ever performs.
@@ -124,6 +124,8 @@ RECONSTRUCT_STATUSES = ["ACTIVE", "REVIEW"]
 REF_VIEW_NAME = "stg_ref_m49_uid_year_vw"
 UNION_VIEW_NAME = "stg_union_vw"
 LONG_VIEW_NAME = "stg_long_vw"
+# Old materialized table, no longer built (ExportPipeline now reads
+# stg_long_vw). The name stays reserved so no source code can reuse it.
 LONG_TABLE_NAME = "stg_long_tbl"
 LONG_OBJECT_NAMES = {REF_VIEW_NAME, UNION_VIEW_NAME, LONG_VIEW_NAME, LONG_TABLE_NAME}
 
@@ -146,7 +148,8 @@ STEP_BUILD_STG_TBL = "BUILD_STG_TBL"          # every update() / reconstruct() g
 STEP_BUILD_REF_VW = "BUILD_REF_VW"
 STEP_BUILD_UNION_VW = "BUILD_UNION_VW"
 STEP_BUILD_LONG_VW = "BUILD_LONG_VW"
-STEP_MATERIALIZE_LONG = "MATERIALIZE_LONG"
+# MATERIALIZE_LONG (stg_long_tbl) is no longer a step; older log rows
+# may still hold it.
 
 # Optional cfg column (not in REQUIRED_CFG_COLUMNS — the cfg table's
 # structure is owned by ConfigSheetSyncer, and a missing column
@@ -314,8 +317,8 @@ class StagePipeline:
         build_long() step that ran.
 
         For build_long() rows, `stg_view` holds the step's input when it
-        is a single object (the scope table for BUILD_REF_VW, stg_long_vw
-        for MATERIALIZE_LONG; NULL otherwise) and `stg_tbl` the object the
+        is a single object (the scope table for BUILD_REF_VW; NULL
+        otherwise) and `stg_tbl` the object the
         step built. The column names are kept for compatibility with
         existing log tables.
 
@@ -486,7 +489,8 @@ class StagePipeline:
         - missing src_*_vw: the source view for afs_source_code doesn't
           exist in the dataset.
         - reserved afs_source_code: its stg_{code}_tbl would have the same
-          name as a build_long() object (e.g. code "long" -> stg_long_tbl).
+          name as a build_long() object or the old stg_long_tbl (e.g.
+          code "long" -> stg_long_tbl).
 
         Skipped rows are printed so they can be fixed and re-synced; they
         are never modified here (a skipped DRAFT row stays DRAFT and will
@@ -965,7 +969,7 @@ END;"""
         build_long() on the same instance includes them); DRAFT rows in
         failed groups stay DRAFT and are retried next run. This is the
         only method that changes a status. It doesn't rebuild
-        stg_long_tbl: run build_long() afterwards for that.
+        stg_long_vw: run build_long() afterwards for that.
 
         Runs on the rows validate() cached at instantiation; nothing is
         re-validated here. Nothing is executed until confirm_apply=True;
@@ -1025,7 +1029,7 @@ END;"""
         promoted it to REVIEW).
 
         Never changes any status. Only rebuilds the stg_{code}_tbl tables:
-        stg_long_tbl is built by build_long(), which should only run when
+        stg_long_vw is built by build_long(), which should only run when
         every group here succeeded.
 
         Groups run in parallel, up to max_concurrency BigQuery jobs at a
@@ -1078,7 +1082,7 @@ END;"""
         return pd.DataFrame(results)
 
     # ------------------------------------------------------------------
-    # Public entry point — BUILD_LONG (every stg_{code}_tbl -> stg_long_tbl)
+    # Public entry point — BUILD_LONG (every stg_{code}_tbl -> stg_long_vw)
     # ------------------------------------------------------------------
 
     def _long_inputs(self) -> Dict[str, Any]:
@@ -1100,7 +1104,7 @@ END;"""
 
         df_cfg = self._runnable_cfg(RECONSTRUCT_STATUSES)
         if df_cfg.empty:
-            raise RuntimeError("No validated ACTIVE / REVIEW cfg rows: nothing to build stg_long_tbl from.")
+            raise RuntimeError("No validated ACTIVE / REVIEW cfg rows: nothing to build stg_long_vw from.")
 
         uids_by_code = {
             code: sorted({str(u) for u in group["afs_uid"]})
@@ -1236,11 +1240,10 @@ LEFT JOIN indicators
   ON joined.afs_uid = indicators.afs_uid"""
 
     def _long_plan(self) -> List[Dict[str, Any]]:
-        """The four build_long() steps, in order. Each item has the log
+        """The three build_long() steps, in order. Each item has the log
         fields (step, stg_view = input, stg_tbl = output, afs_uid_list),
         the statement to run (`sql`), a standalone SELECT to dry-run
-        (`dry_run_sql`; None for MATERIALIZE_LONG, whose SELECT is the
-        BUILD_LONG_VW one) and whether to count the output's rows."""
+        (`dry_run_sql`) and whether to count the output's rows."""
         inputs = self._long_inputs()
         uids = inputs["uids"]
 
@@ -1266,14 +1269,6 @@ LEFT JOIN indicators
             {"step": STEP_BUILD_LONG_VW, "stg_view": None, "stg_tbl": LONG_VIEW_NAME,
              "afs_uid_list": [], "sql": view_sql(LONG_VIEW_NAME, long_select),
              "dry_run_sql": long_select_standalone, "count_rows": False},
-            {"step": STEP_MATERIALIZE_LONG, "stg_view": LONG_VIEW_NAME, "stg_tbl": LONG_TABLE_NAME,
-             "afs_uid_list": [],
-             # No ORDER BY: BigQuery doesn't keep or use a table's row
-             # order (only partitioning / clustering prune data), so sorting
-             # here would only cost time. The Parquet export sorts instead.
-             "sql": (f"CREATE OR REPLACE TABLE `{self._table_fqn(LONG_TABLE_NAME)}` AS\n"
-                     f"SELECT * FROM `{self._table_fqn(LONG_VIEW_NAME)}`"),
-             "dry_run_sql": None, "count_rows": True},
         ]
 
     def _run_long_step(self, item: Dict[str, Any], run_id: Optional[str] = None) -> Dict[str, Any]:
@@ -1307,7 +1302,7 @@ LEFT JOIN indicators
         return result
 
     def _long_step(self, step: str, confirm_apply: bool) -> Dict[str, Any]:
-        """Shared body of the four public step methods: preview (the SQL)
+        """Shared body of the three public step methods: preview (the SQL)
         or run one step on its own. Single steps are not logged; only
         build_long() writes to the log table."""
         item = next(i for i in self._long_plan() if i["step"] == step)
@@ -1332,15 +1327,11 @@ LEFT JOIN indicators
         """Step 3 of build_long(): VIEW stg_long_vw. Needs steps 1-2."""
         return self._long_step(STEP_BUILD_LONG_VW, confirm_apply)
 
-    def materialize_long(self, confirm_apply: bool = False) -> Dict[str, Any]:
-        """Step 4 of build_long(): TABLE stg_long_tbl from stg_long_vw.
-        Needs steps 1-3. The only step that reads (and bills) data."""
-        return self._long_step(STEP_MATERIALIZE_LONG, confirm_apply)
-
     def build_long(self, confirm_apply: bool = False) -> pd.DataFrame:
-        """Build stg_long_tbl from every stg_{code}_tbl, always in full:
-        build_ref_view -> build_union_view -> build_long_view ->
-        materialize_long, stopping at the first failure. See the module
+        """Build stg_long_vw from every stg_{code}_tbl, always in full:
+        build_ref_view -> build_union_view -> build_long_view, stopping at
+        the first failure. Only views: nothing is materialized here
+        (ExportPipeline.build_stg_table() does that). See the module
         docstring for what each object holds.
 
         Reads the validated ACTIVE / REVIEW rows; never changes any
@@ -1363,7 +1354,7 @@ LEFT JOIN indicators
                 self._dry_run_error(i["dry_run_sql"]) if i["dry_run_sql"] else None for i in plan
             ]
             n_failed = int(preview["dry_run_error"].notna().sum())
-            print(f"[DRY RUN] build_long(): {len(plan)} step(s) -> `{LONG_TABLE_NAME}`, "
+            print(f"[DRY RUN] build_long(): {len(plan)} step(s) -> `{LONG_VIEW_NAME}`, "
                   f"{len(plan[0]['afs_uid_list'])} afs_uid. Set confirm_apply=True to execute.")
             if n_failed:
                 print(f"WARNING: {n_failed} step(s) failed the BigQuery dry run — see dry_run_error.")
@@ -1378,7 +1369,8 @@ LEFT JOIN indicators
             print(f"  -> {result['job_status']}"
                   + (f": {result['error_message']}" if result["job_status"] != "SUCCESS" else ""))
             if result["job_status"] != "SUCCESS":
-                print(f"[{run_id}] Stopped at step {n}/{len(plan)}; `{LONG_TABLE_NAME}` was not rebuilt.")
+                print(f"[{run_id}] Stopped at step {n}/{len(plan)}; fix it and run build_long() again "
+                      f"before exporting `{LONG_VIEW_NAME}`.")
                 break
 
         self._write_log(run_id, RUN_TYPE_BUILD_LONG, results)
@@ -1395,7 +1387,7 @@ LEFT JOIN indicators
         DELETED, or was skipped by validate(). update() / reconstruct()
         never touch these tables, so their data stays as of their last
         write (build_long() doesn't read them either). Nothing is dropped;
-        this only reports. stg_long_tbl is not a per-source table and is
+        this only reports. stg_long_tbl (old) is not a per-source table and is
         never listed.
 
         Based on the cfg cache from the last validate().

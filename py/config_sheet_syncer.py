@@ -17,6 +17,14 @@ the constructor arguments that fit its use case. Both follow the same
       "code"; pass a different column (e.g. "afs_source_code",
       "afs_uid") if that's not the right key for a given sheet.
 
+Backup / restore of the whole workbook (both configs share one Google
+workbook, so these work on the workbook, not on one worksheet):
+
+    ConfigSheetSyncer.backup_workbook(spreadsheet, backup_dir)
+        every worksheet -> one local Excel file (one tab per worksheet)
+    ConfigSheetSyncer.restore_workbook(gs_client, spreadsheet_url, xlsx_path)
+        that Excel file -> the Google workbook at spreadsheet_url
+
 Environment-free: the spreadsheet, worksheet names and both BigQuery
 table ids are passed in by the caller. Table ids are always full ids
 (`project.dataset.table`), like the pipeline modules.
@@ -26,8 +34,10 @@ See the class and method docstrings below for full details.
 
 from __future__ import annotations
 
+import os
+import re
 from datetime import datetime
-from typing import Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import gspread
 import pandas as pd
@@ -43,6 +53,15 @@ def _full_id(value: str, n_parts: int, label: str) -> str:
         shape = "project.dataset" if n_parts == 2 else "project.dataset.table"
         raise ValueError(f"{label} must be a full id ({shape}), got {value!r}")
     return value
+
+
+# Backup file: tab with information about the backup itself. It is skipped
+# on restore. Starts with "_" so it can't clash with a config worksheet.
+BACKUP_INFO_SHEET = "_backup_info"
+
+# Characters Excel doesn't allow in a sheet name, and its length limit.
+_EXCEL_BAD_SHEET_CHARS = re.compile(r"[\[\]:*?/\\]")
+_EXCEL_MAX_SHEET_NAME = 31
 
 
 class ConfigSheetSyncer:
@@ -514,3 +533,213 @@ class ConfigSheetSyncer:
         for table_id, exists in result.items():
             print(f"Table '{table_id}' {'exists' if exists else 'does NOT exist'}.")
         return result
+
+    # ------------------------------------------------------------------
+    # Backup / restore of the whole workbook (local Excel file)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def backup_workbook(
+        spreadsheet: gspread.Spreadsheet,
+        backup_dir: str = "back_up",
+        file_prefix: Optional[str] = None,
+    ) -> str:
+        """Read-only on the Google side. Saves every worksheet of
+        `spreadsheet` into one local Excel file, one tab per worksheet,
+        in the same order, plus a `_backup_info` tab (source URL, time,
+        worksheet list).
+
+        Cells are saved as the text the Sheet shows (get_all_values()),
+        every cell as a string, so leading zeros and codes are kept as
+        they are. Formulas, formatting, colors, filters and data
+        validation are NOT saved: only the values.
+
+        Args:
+            spreadsheet: the gspread Spreadsheet to back up.
+            backup_dir: local folder for the file; created if missing.
+            file_prefix: start of the file name. Defaults to the
+                spreadsheet title.
+
+        Returns:
+            The path of the file written:
+            `{backup_dir}/{file_prefix}_YYYYMMDD_HHMMSS.xlsx`.
+        """
+        from openpyxl import Workbook  # only needed here
+
+        worksheets = spreadsheet.worksheets()
+        for ws in worksheets:
+            ConfigSheetSyncer._check_excel_sheet_name(ws.title)
+
+        now = datetime.now()
+        prefix = file_prefix or spreadsheet.title
+        prefix = re.sub(r"[^\w.-]+", "_", prefix).strip("_") or "workbook"
+        os.makedirs(backup_dir, exist_ok=True)
+        path = os.path.join(backup_dir, f"{prefix}_{now:%Y%m%d_%H%M%S}.xlsx")
+
+        wb = Workbook()
+        wb.remove(wb.active)
+        summary = []
+        for ws in worksheets:
+            values = ws.get_all_values()
+            xl = wb.create_sheet(ws.title)
+            ConfigSheetSyncer._write_text_rows(xl, values)
+            n_cols = max((len(r) for r in values), default=0)
+            summary.append((ws.title, len(values), n_cols))
+            print(f"[Backup] '{ws.title}': {len(values)} rows x {n_cols} cols")
+
+        info = wb.create_sheet(BACKUP_INFO_SHEET)
+        ConfigSheetSyncer._write_text_rows(info, [
+            ["key", "value"],
+            ["spreadsheet_title", spreadsheet.title],
+            ["spreadsheet_url", spreadsheet.url],
+            ["backup_time", now.strftime("%Y-%m-%d %H:%M:%S")],
+            ["note", "Values only (as shown in the Sheet). No formulas or formatting."],
+            [],
+            ["worksheet", "rows", "cols"],
+        ] + [[t, str(r), str(c)] for t, r, c in summary])
+
+        wb.save(path)
+        print(f"[Backup] Done: {len(worksheets)} worksheet(s) -> {path}")
+        return path
+
+    @staticmethod
+    def restore_workbook(
+        gs_client: gspread.Client,
+        spreadsheet_url: str,
+        xlsx_path: str,
+        sheet_names: Optional[List[str]] = None,
+        value_input_option: str = "RAW",
+        confirm_apply: bool = False,
+    ) -> pd.DataFrame:
+        """Rebuild the worksheets of a Google workbook from a file made
+        by backup_workbook().
+
+        For each tab of the Excel file (except `_backup_info`), or only
+        the tabs in `sheet_names`: the worksheet of the same name in the
+        target workbook is created if missing, otherwise cleared, then
+        filled with the saved values. Worksheets of the target that are
+        not in the file are left alone. Nothing else is changed (no
+        BigQuery table, no log row).
+
+        Args:
+            gs_client: an authorized gspread Client.
+            spreadsheet_url: URL of the target Google workbook. It must
+                exist already (an empty new workbook is fine) and be
+                editable by the signed-in account.
+            xlsx_path: the backup file.
+            sheet_names: restore only these tabs. None = every tab.
+            value_input_option: "RAW" (default) writes every cell as the
+                saved text, so "007" stays "007". "USER_ENTERED" lets
+                Google parse numbers, dates and formulas, like a person
+                typing.
+            confirm_apply: False (default) only prints and returns the
+                plan. True writes to the Google workbook.
+
+        Returns:
+            One row per tab: sheet_name, rows, cols, action
+            (CREATE / REPLACE), and status after a real run.
+        """
+        from openpyxl import load_workbook  # only needed here
+
+        wb = load_workbook(xlsx_path, read_only=True, data_only=False)
+        tabs = [n for n in wb.sheetnames if n != BACKUP_INFO_SHEET]
+        if sheet_names is not None:
+            missing = sorted(set(sheet_names) - set(tabs))
+            if missing:
+                raise ValueError(f"Not in the backup file: {missing}. Tabs in the file: {tabs}")
+            tabs = [n for n in tabs if n in sheet_names]
+
+        data = {name: ConfigSheetSyncer._read_text_rows(wb[name]) for name in tabs}
+        wb.close()
+
+        target = gs_client.open_by_url(spreadsheet_url)
+        existing = {ws.title: ws for ws in target.worksheets()}
+
+        plan = pd.DataFrame([
+            {
+                "sheet_name": name,
+                "rows": len(rows),
+                "cols": max((len(r) for r in rows), default=0),
+                "action": "REPLACE" if name in existing else "CREATE",
+                "status": None,
+            }
+            for name, rows in data.items()
+        ])
+        untouched = [t for t in existing if t not in data]
+
+        if not confirm_apply:
+            print(f"[DRY RUN] restore_workbook(): {len(plan)} worksheet(s) of '{target.title}' "
+                  f"would be written from {xlsx_path}. Set confirm_apply=True to execute.")
+            if untouched:
+                print(f"    Left alone (not in the file): {untouched}")
+            return plan
+
+        for i, row in plan.iterrows():
+            name, values = row["sheet_name"], data[row["sheet_name"]]
+            n_rows, n_cols = max(row["rows"], 1), max(row["cols"], 1)
+            try:
+                ws = existing.get(name)
+                if ws is None:
+                    ws = target.add_worksheet(title=name, rows=n_rows, cols=n_cols)
+                else:
+                    ws.clear()
+                    ws.resize(rows=n_rows, cols=n_cols)
+                if values:
+                    width = row["cols"]
+                    padded = [r + [""] * (width - len(r)) for r in values]
+                    ws.update(padded, value_input_option=value_input_option)
+                plan.at[i, "status"] = "SUCCESS"
+                print(f"[Restore] '{name}': {row['action']} {row['rows']} rows x {row['cols']} cols")
+            except Exception as e:  # noqa: BLE001 - keep going, report per tab
+                plan.at[i, "status"] = f"FAILED: {e}"
+                print(f"[Restore] '{name}' FAILED: {e}")
+
+        n_ok = int((plan["status"] == "SUCCESS").sum())
+        print(f"[Restore] Done: {n_ok}/{len(plan)} worksheet(s) restored into '{target.title}' ({target.url})")
+        if untouched:
+            print(f"    Left alone (not in the file): {untouched}")
+        return plan
+
+    @staticmethod
+    def _check_excel_sheet_name(title: str) -> None:
+        """Excel refuses some sheet names that Google allows: stop before
+        writing anything instead of saving a renamed tab."""
+        if len(title) > _EXCEL_MAX_SHEET_NAME or _EXCEL_BAD_SHEET_CHARS.search(title) or title == BACKUP_INFO_SHEET:
+            raise ValueError(
+                f"Worksheet name {title!r} can't be a tab name in the Excel backup "
+                f"(max {_EXCEL_MAX_SHEET_NAME} chars, none of [ ] : * ? / \\, not {BACKUP_INFO_SHEET!r}). "
+                "Rename it in the Sheet first."
+            )
+
+    @staticmethod
+    def _write_text_rows(xl_ws: Any, rows: List[List[str]]) -> None:
+        """Write rows to an openpyxl worksheet, every cell as text. A value
+        that starts with "=" is kept as text too (openpyxl would otherwise
+        save it as a formula)."""
+        for r, row in enumerate(rows, start=1):
+            for c, value in enumerate(row, start=1):
+                if value == "":
+                    continue
+                cell = xl_ws.cell(row=r, column=c, value=str(value))
+                cell.data_type = "s"
+
+    @staticmethod
+    def _read_text_rows(xl_ws: Any) -> List[List[str]]:
+        """Read an openpyxl worksheet back as rows of strings. Empty cells
+        become "", trailing empty cells and rows are dropped. Values that
+        are not text (e.g. a number typed into the file by hand) are
+        turned into their text form."""
+        rows: List[List[str]] = []
+        for raw in xl_ws.iter_rows(values_only=True):
+            row = ["" if v is None else ConfigSheetSyncer._cell_text(v) for v in raw]
+            while row and row[-1] == "":
+                row.pop()
+            rows.append(row)
+        while rows and not rows[-1]:
+            rows.pop()
+        return rows
+
+    @staticmethod
+    def _cell_text(value: Any) -> str:
+        if isinstance(value, float) and value.is_integer():
+            return str(int(value))
+        return str(value)
